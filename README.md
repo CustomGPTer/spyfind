@@ -12,6 +12,32 @@
 
 SpyFind sweeps a room for hidden cameras over Bluetooth and Wi-Fi, names AirTags and other trackers and warns you if one is travelling with you, and checks your phone for stalkerware. Nothing it finds leaves your phone.
 
+### Hidden cameras
+
+- **Wi-Fi camera scan:** Finds every device on the Wi-Fi, asks each one what it is, and marks cameras: those that answer camera searches, stream live video or match known camera makers.
+- **Camera set-up hotspots:** Lists nearby Wi-Fi names that new cameras broadcast while they wait to be set up, with how close each one is.
+- **Lens finder:** Uses the torch and the camera to pick out the tiny glint of a lens, with a strobe and colour filters to tell a lens from a sequin.
+- **Infrared finder and magnetic scanner:** See the night-vision lights some cameras use, and find the magnets and coils inside chargers, clocks and smoke alarms.
+
+### Trackers
+
+- **Know what is near you:** AirTags and other Find My items, Samsung SmartTags, Tile, Chipolo and Google Find Hub tags are named, and SpyFind shows when one is away from its owner.
+- **Tracker Watch:** Off until you switch it on. Every five minutes it listens briefly and warns you if the same tracker has been with you at several different places.
+- **Find it and make it ring:** A hot and cold dial with Geiger clicks and vibration, and a button to make an AirTag or Find Hub tag play its sound.
+
+### Your phone
+
+- **Spyware app scan:** Checks every app against a published list of known stalkerware, by name and by signing certificate, then scores every other app for risky access.
+- **Camera and mic alert:** Off until you switch it on. Tells you the moment any app turns the camera or microphone on.
+- **Safety first:** Before anything is removed, SpyFind explains that removing spyware can alert the person who put it there, and points you to help.
+
+### Everyday
+
+- **Room Sweep:** Bedroom, bathroom, hotel room, rental, living room, changing room, office or car: a checklist of the places cameras are hidden and the tool to use for each.
+- **Reports and history:** Every scan and sweep is kept on the phone and can be shared as a PDF report.
+- **Trusted devices:** Mark your own earbuds, watch and router once, and they are never flagged again.
+- **App lock, widget and tile:** A PIN or fingerprint lock, a home screen widget and a Quick Settings tile for Tracker Watch.
+
 ## Download the SpyFind APK
 
 - **Official download:** [torusapps.com/spyfind](https://torusapps.com/spyfind/), with the app's screens, release notes and privacy X-ray.
