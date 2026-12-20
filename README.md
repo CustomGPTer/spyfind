@@ -8,6 +8,29 @@
 
 <p align="center"><img src="screens/spyfind-1.webp" width="220" alt="SpyFind screen 1"> <img src="screens/spyfind-2.webp" width="220" alt="SpyFind screen 2"> <img src="screens/spyfind-3.webp" width="220" alt="SpyFind screen 3"></p>
 
+## Open source
+
+SpyFind is free and open source under the [GNU GPL version 3](LICENSE), with the additional terms in [NOTICE](NOTICE). Anyone can read the code, check what it does and build it themselves.
+
+- **Source code:** the [`SpyFind/`](SpyFind/) folder.
+- **How it is secured:** [SECURITY.md](SECURITY.md) explains what it protects against and how.
+- **Every release is checked:** the [Verify release](../../actions/workflows/verify.yml) workflow builds SpyFind from this code and confirms the published APK matches it file for file (apart from its signature).
+- **Forks are welcome,** but they must keep the credit "Based on SpyFind by Jonathan Jackson – torusapps.com" in their About screen, use their own name and icon, and stay under GPL-3.0.
+- **Questions and ideas:** [Torus Apps community](https://github.com/CustomGPTer/torus-community/discussions).
+
+### Build it yourself
+
+JDK 21 and the Android SDK:
+
+```
+cd SpyFind
+echo "sdk.dir=/path/to/android-sdk" > local.properties
+./gradlew :app:assembleRelease
+python3 ../.github/verify_apk.py SpyFind.apk app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+Without the signing files the build is left unsigned. The last line compares your build with an APK downloaded from torusapps.com or the Releases page.
+
 ## About SpyFind
 
 SpyFind sweeps a room for hidden cameras over Bluetooth and Wi-Fi, names AirTags and other trackers and warns you if one is travelling with you, and checks your phone for stalkerware. Nothing it finds leaves your phone.
