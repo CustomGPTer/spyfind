@@ -34,6 +34,33 @@ object Perms {
 
     fun hasNotifications(ctx: Context) = notifications.all { granted(ctx, it) }
 
+    /** What the Wi-Fi camera scan needs: location (Android won't name networks or list hotspots without it). */
+    val wifi: Array<String> = arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+
+    fun hasWifi(ctx: Context) = granted(ctx, Manifest.permission.ACCESS_FINE_LOCATION)
+
+    /**
+     * True only if an alert on [channel] would actually be shown: the permission is granted,
+     * notifications aren't turned off for SpyFind, and that channel isn't muted.
+     */
+    fun canAlert(ctx: Context, channel: String): Boolean {
+        if (!hasNotifications(ctx)) return false
+        val nm = ctx.getSystemService(android.app.NotificationManager::class.java) ?: return false
+        if (!nm.areNotificationsEnabled()) return false
+        val ch = nm.getNotificationChannel(channel) ?: return true
+        return ch.importance != android.app.NotificationManager.IMPORTANCE_NONE
+    }
+
+    /** Opens SpyFind's notification settings, or one channel's settings. */
+    fun openNotificationSettings(ctx: Context, channel: String? = null) {
+        val i = if (channel != null && hasNotifications(ctx) &&
+            ctx.getSystemService(android.app.NotificationManager::class.java)?.areNotificationsEnabled() == true)
+            android.content.Intent(android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName).putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel)
+        else android.content.Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, ctx.packageName)
+        runCatching { ctx.startActivity(i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
     fun bluetoothOn(ctx: Context): Boolean =
         (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter?.isEnabled == true
 

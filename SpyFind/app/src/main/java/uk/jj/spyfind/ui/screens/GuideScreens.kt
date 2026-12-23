@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -140,6 +141,9 @@ fun GuardScreen(onBack: () -> Unit) {
         val loaded = withContext(Dispatchers.IO) { db.guardEvents() }
         value = loaded
     }
+    val tick = rememberResumeTick()
+    val canNotify = remember(tick, s.guardOn) { uk.jj.spyfind.ble.Perms.canAlert(ctx, GuardService.CH_ALERT) }
+    // Monitoring still starts if notifications are refused, but the screen then says plainly that it only logs.
     val perm = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestMultiplePermissions()) {
         GuardService.start(ctx)
     }
@@ -151,7 +155,8 @@ fun GuardScreen(onBack: () -> Unit) {
                     IconTile(Icons.Rounded.ReportProblem, if (s.guardOn) p.ok else p.muted, 52.dp)
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(if (s.guardOn) "Alerts are on" else "Alerts are off", style = MaterialTheme.typography.titleLarge, color = if (s.guardOn) p.ok else p.text)
+                        Text(when { !s.guardOn -> "Alerts are off"; canNotify -> "Alerts are on"; else -> "Logging only" },
+                            style = MaterialTheme.typography.titleLarge, color = if (s.guardOn && canNotify) p.ok else if (s.guardOn) p.warn else p.text)
                         Text("Get a notification whenever any app switches on the camera or microphone, with a log of when.", style = MaterialTheme.typography.bodySmall)
                     }
                 }
@@ -159,6 +164,14 @@ fun GuardScreen(onBack: () -> Unit) {
                 if (s.guardOn) GhostButton("Turn off", Modifier.fillMaxWidth(), color = p.muted) { GuardService.stop(ctx) }
                 else PrimaryButton("Turn on", Modifier.fillMaxWidth()) {
                     if (uk.jj.spyfind.ble.Perms.hasNotifications(ctx)) GuardService.start(ctx) else perm.launch(uk.jj.spyfind.ble.Perms.notifications)
+                }
+            }
+            if (s.guardOn && !canNotify) {
+                Spacer(Modifier.height(10.dp))
+                SfCard(Modifier.fillMaxWidth(), highlight = p.warn, onClick = { uk.jj.spyfind.ble.Perms.openNotificationSettings(ctx, GuardService.CH_ALERT) }) {
+                    Text("Notifications are blocked", style = MaterialTheme.typography.titleSmall, color = p.warn)
+                    Text("SpyFind is still watching the camera and microphone and logs every use below, but it can't tell you when it happens. Tap to turn notifications back on.",
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
             Spacer(Modifier.height(10.dp))
@@ -170,7 +183,11 @@ fun GuardScreen(onBack: () -> Unit) {
                 SfCard(Modifier.fillMaxWidth().padding(bottom = 8.dp), padding = 12.dp) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(e.what, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        Text(Fmt.whenText(e.ts) + if (e.ended > 0) " · ${((e.ended - e.ts) / 1000).coerceAtLeast(1)}s" else " · on now",
+                        Text(Fmt.whenText(e.ts) + when {
+                            e.ended > 0 -> " · ${((e.ended - e.ts) / 1000).coerceAtLeast(1)}s"
+                            e.ended < 0 || !GuardService.running -> " · end not recorded (alerts were off)"
+                            else -> " · on now"
+                        },
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }

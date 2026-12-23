@@ -52,6 +52,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -97,10 +99,12 @@ fun WatchScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
     val db = Db.get(ctx)
     val changes by db.changes.collectAsState()
     val tick = rememberResumeTick()
+    // Every unresolved alert, however many dismissed ones are newer.
     val alerts by produceState(emptyList<TrackerAlert>(), changes, tick) {
-        val loaded = withContext(Dispatchers.IO) { db.alerts() }
+        val loaded = withContext(Dispatchers.IO) { db.activeAlerts() }
         value = loaded
     }
+    val canNotify = remember(tick, settings.watchOn) { Perms.canAlert(ctx, TrackerWatchService.CH_ALERTS) }
     val seen by produceState(emptyList<Pair<TrackerSummary, FollowResult>>(), changes, tick, settings.lastWatchCheck, settings.sensitivity) {
         val loaded = withContext(Dispatchers.IO) {
             val since = System.currentTimeMillis() - TrackerWatchService.DAY_MS
@@ -131,20 +135,35 @@ fun WatchScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
                     if (on) PulseRings(Modifier.size(190.dp), p.ok, rings = 3, periodMs = 2800, maxAlpha = 0.4f)
                     ShieldBadge(on)
                 }
-                Text(if (on) "Watching for trackers" else "Tracker Watch is off", style = MaterialTheme.typography.headlineSmall,
-                    color = if (on) hero else p.text, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
+                val problem = settings.watchProblem.takeIf { on && it.isNotEmpty() }
+                // A check more than 15 minutes old means checks are being held back by the phone.
+                val stale = on && problem == null && settings.lastWatchCheck > 0 && System.currentTimeMillis() - settings.lastWatchCheck > 15 * 60_000L
+                Text(when { !on -> "Tracker Watch is off"; problem != null -> "Tracker Watch can't listen"; else -> "Watching for trackers" }, style = MaterialTheme.typography.headlineSmall,
+                    color = if (problem != null) p.warn else if (on) hero else p.text, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth())
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    if (on) {
-                        if (settings.lastWatchCheck == 0L) "First check is running now."
-                        else "Last check ${Fmt.time(settings.lastWatchCheck)}, next in about 5 minutes. " +
+                    when {
+                        !on -> "Turn it on and SpyFind listens every 5 minutes for AirTags, SmartTags, Tile and other trackers that stay with you as you move."
+                        problem != null -> problem + if (settings.lastWatchCheck > 0) " Last successful check ${Fmt.ago(settings.lastWatchCheck)}." else " No check has worked yet."
+                        settings.lastWatchCheck == 0L -> "First check is running now."
+                        stale -> "Last successful check ${Fmt.ago(settings.lastWatchCheck)}. Your phone seems to be delaying checks – see the battery tip below."
+                        else -> "Last check ${Fmt.time(settings.lastWatchCheck)}, next in about 5 minutes. " +
                             when (settings.lastWatchNear) { 0 -> "No unknown trackers nearby."; 1 -> "1 unknown tracker nearby."; else -> "${settings.lastWatchNear} unknown trackers nearby." }
-                    } else "Turn it on and SpyFind listens every 5 minutes for AirTags, SmartTags, Tile and other trackers that stay with you as you move.",
-                    style = MaterialTheme.typography.bodyMedium, color = p.muted, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
+                    },
+                    style = MaterialTheme.typography.bodyMedium, color = if (problem != null) p.warn else p.muted, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth()
                 )
                 Spacer(Modifier.height(16.dp))
                 if (on) GhostButton("Turn off", Modifier.fillMaxWidth(), Icons.Rounded.PowerSettingsNew, p.muted) { TrackerWatchService.stop(ctx) }
                 else PrimaryButton("Turn on Tracker Watch", Modifier.fillMaxWidth(), Icons.Rounded.Shield) { turnOn() }
+            }
+
+            if (on && !canNotify) {
+                Spacer(Modifier.height(12.dp))
+                SfCard(Modifier.fillMaxWidth(), highlight = p.warn, onClick = { Perms.openNotificationSettings(ctx, TrackerWatchService.CH_ALERTS) }) {
+                    Text("Tracker alerts are blocked", style = MaterialTheme.typography.titleSmall, color = p.warn)
+                    Text("Tracker Watch is still listening and any alert appears on this screen, but you won't get a notification. Tap to turn tracker alerts back on.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
             }
 
             if (on && !batteryOk) {
@@ -164,7 +183,7 @@ fun WatchScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
                 }
             }
 
-            val active = alerts.filter { !it.dismissed }
+            val active = alerts
             if (active.isNotEmpty()) {
                 SectionLabel("Alerts")
                 active.forEach { a -> AlertRow(a) { nav("alert/${a.id}") } }
@@ -255,15 +274,25 @@ fun AlertScreen(id: Long, onBack: () -> Unit, nav: (String) -> Unit) {
     val p = SF.c
     val db = Db.get(ctx)
     val sens = Prefs.get(ctx).now.sensitivity
+    // The alert is loaded by id, and its route is limited to the 24 hours that led to it,
+    // so later movements never appear as evidence for an older alert.
+    var missing by remember { mutableStateOf(false) }
     val data by produceState<Pair<TrackerAlert, FollowResult>?>(null, id) {
         val loaded = withContext(Dispatchers.IO) {
-            db.alert(id)?.let { a -> a to FollowDetector.evaluate(db.sightings(a.key, System.currentTimeMillis() - TrackerWatchService.DAY_MS), sens) }
+            db.alert(id)?.let { a -> a to FollowDetector.evaluate(db.sightings(a.key, a.ts - TrackerWatchService.DAY_MS, a.ts), sens) }
         }
+        if (loaded == null) missing = true
         value = loaded
     }
     Column(Modifier.fillMaxSize()) {
         TopBar("Tracker alert", onBack)
+        if (missing) {
+            Text("This alert has been deleted, so its details aren't available any more.", style = MaterialTheme.typography.bodyMedium, color = p.muted,
+                modifier = Modifier.padding(24.dp))
+            return@Column
+        }
         val (a, r) = data ?: return@Column
+        val routeGone = r.sightings == 0
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).navigationBarsPadding()) {
             SfCard(Modifier.fillMaxWidth(), highlight = p.danger) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -285,13 +314,18 @@ fun AlertScreen(id: Long, onBack: () -> Unit, nav: (String) -> Unit) {
                 )
             }
             SectionLabel("Where it was with you")
-            PathSketch(Modifier.fillMaxWidth().height(210.dp), r.path)
+            if (routeGone) {
+                SfCard(Modifier.fillMaxWidth()) {
+                    Text("The route behind this alert has been deleted – SpyFind keeps locations for 24 hours at most. The numbers below are the ones recorded when the alert was raised.",
+                        style = MaterialTheme.typography.bodySmall)
+                }
+            } else PathSketch(Modifier.fillMaxWidth().height(210.dp), r.path)
             Spacer(Modifier.height(8.dp))
             SfCard(Modifier.fillMaxWidth()) {
-                StatLine("Places", "${r.places}")
-                StatLine("Time with you", Fmt.minutes(r.minutes))
-                StatLine("Distance travelled", Fmt.metres(r.travelledM))
-                StatLine("Times heard", "${r.sightings}")
+                StatLine("Places", "${a.places}")
+                StatLine("Time with you", Fmt.minutes(a.minutes))
+                if (!routeGone) StatLine("Distance travelled", Fmt.metres(r.travelledM))
+                if (!routeGone) StatLine("Times heard", "${r.sightings}")
                 StatLine("Alert raised", Fmt.whenText(a.ts))
             }
             SectionLabel("What you can do")

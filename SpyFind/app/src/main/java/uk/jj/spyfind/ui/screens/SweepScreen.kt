@@ -86,31 +86,40 @@ fun SweepScreen(onBack: () -> Unit, nav: (String) -> Unit) {
     val net by NetScanner.devices.collectAsState()
     val hs by NetScanner.hotspots.collectAsState()
     val trusted by Db.get(ctx).trusted.collectAsState()
+    val dbChanges by Db.get(ctx).changes.collectAsState()
+    val btOutcome by Radar.outcome.collectAsState()
+    val netOutcome by NetScanner.outcome.collectAsState()
+    val btError by Radar.error.collectAsState()
     val blocker = scanBlocker()
     var started by rememberSaveable { mutableStateOf(false) }
     var wifiIncluded by rememberSaveable { mutableStateOf(false) }
 
     fun start() {
-        Radar.startSweep(ctx)
-        wifiIncluded = NetScanner.start(ctx)
+        // Both parts share one group, so Home reports the whole sweep, not whichever part finished last.
+        val group = Saver.newGroup()
+        Radar.startSweep(ctx, group = group)
+        wifiIncluded = NetScanner.start(ctx, group)
         started = true
     }
     LaunchedEffect(blocker) { if (!started && blocker == null) start() }
-    LaunchedEffect(btPhase) { if (btPhase == ScanPhase.DONE && started) withContext(Dispatchers.IO) { Saver.bluetooth(ctx, false) } }
-    LaunchedEffect(netPhase) { if (netPhase == ScanPhase.DONE && started) withContext(Dispatchers.IO) { Saver.wifi(ctx) } }
+    // Finished parts are saved by the scanners themselves, even if this screen is closed.
 
     val scanning = btPhase == ScanPhase.SCANNING || (wifiIncluded && netPhase == ScanPhase.SCANNING)
     val progress = if (wifiIncluded) (btProg + netProg) / 2f else btProg
-    val findings = remember(bt, net, hs, trusted) {
+    val findings = remember(bt, net, hs, trusted, wifiIncluded, dbChanges) {
         val b = bt.values.filter { it.risk(trusted).rank >= Risk.MEDIUM.rank }.map {
             Finding(it.cls.title, "Bluetooth · ${it.cls.kind.label}", it.risk(trusted), it.cls.kind, "device/${it.address}")
         }
-        val n = net.values.filter { !it.ev.isSelf && "net:${it.ev.ip}" !in trusted && it.cls.risk.rank >= Risk.MEDIUM.rank }.map {
+        // Wi-Fi results only count when this sweep actually checked the network.
+        val n = if (!wifiIncluded) emptyList() else net.values.filter { !it.ev.isSelf && !NetScanner.isTrusted(it, trusted) && it.cls.risk.rank >= Risk.MEDIUM.rank }.map {
             Finding(it.cls.title, "Wi-Fi network · ${it.ev.ip}", it.cls.risk, it.cls.kind, "netdevice/${it.ev.ip}")
         }
-        val h = hs.filter { it.verdict.risk.rank >= 2 }.map { Finding(it.ssid, "Camera hotspot · ${it.rssi} dBm", it.verdict.risk, uk.jj.spyfind.core.Kind.CAMERA, "wifi") }
+        val h = if (!wifiIncluded) emptyList() else hs.filter { it.verdict.risk.rank >= 2 }.map { Finding(it.ssid, "Camera hotspot · ${it.rssi} dBm", it.verdict.risk, uk.jj.spyfind.core.Kind.CAMERA, "wifi") }
         (h + n + b).sortedByDescending { it.risk.rank }
     }
+    // A clean result is only given when every check in this sweep ran to the end.
+    val complete = btOutcome == uk.jj.spyfind.ble.ScanOutcome.COMPLETE && (!wifiIncluded || netOutcome == uk.jj.spyfind.ble.ScanOutcome.COMPLETE)
+    val stopped = btOutcome == uk.jj.spyfind.ble.ScanOutcome.CANCELLED || (wifiIncluded && netOutcome == uk.jj.spyfind.ble.ScanOutcome.CANCELLED)
 
     Column(Modifier.fillMaxSize()) {
         TopBar("Full Sweep", onBack)
@@ -122,7 +131,7 @@ fun SweepScreen(onBack: () -> Unit, nav: (String) -> Unit) {
                         val rad = (0.18f + 0.8f * (ln(it.metres.coerceIn(0.3, 30.0) / 0.3) / ln(100.0)).toFloat()).coerceIn(0.15f, 0.96f)
                         val r = it.risk(trusted)
                         Blip(ang, rad, if (r == Risk.NONE) p.accent else p.risk(r), if (r.rank >= 2) 1.5f else 0.9f)
-                    } + net.values.filter { !it.ev.isSelf }.take(20).mapIndexed { i, d ->
+                    } + (if (wifiIncluded) net.values else emptyList()).filter { !it.ev.isSelf }.take(20).mapIndexed { i, d ->
                         Blip((i * 47f + 13f) % 360f, 0.88f, if (d.cls.risk == Risk.NONE) p.accent2 else p.risk(d.cls.risk), if (d.cls.risk.rank >= 2) 1.5f else 0.7f)
                     }
                     RadarScope(Modifier.size(260.dp), blips, active = scanning)
@@ -144,19 +153,39 @@ fun SweepScreen(onBack: () -> Unit, nav: (String) -> Unit) {
                     }
                     started -> {
                         val bad = findings.size
-                        SfCard(Modifier.fillMaxWidth(), highlight = if (bad > 0) p.warn else p.ok) {
+                        val clean = complete && bad == 0
+                        SfCard(Modifier.fillMaxWidth(), highlight = if (clean) p.ok else p.warn) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconTile(if (bad > 0) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle, if (bad > 0) p.warn else p.ok, 52.dp)
+                                IconTile(if (clean) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber, if (clean) p.ok else p.warn, 52.dp)
                                 Spacer(Modifier.width(14.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text("Sweep complete", style = MaterialTheme.typography.titleLarge)
-                                    Text(when (bad) { 0 -> "Nothing suspicious found"; 1 -> "1 thing needs a look"; else -> "$bad things need a look" },
-                                        style = MaterialTheme.typography.bodyMedium, color = if (bad > 0) p.warn else p.ok)
+                                    Text(when { complete -> "Sweep complete"; stopped -> "Sweep stopped early"; else -> "Sweep incomplete" }, style = MaterialTheme.typography.titleLarge)
+                                    Text(
+                                        when {
+                                            bad == 1 -> "1 thing needs a look"
+                                            bad > 1 -> "$bad things need a look"
+                                            complete -> "Nothing suspicious found"
+                                            else -> "Not every check finished – this isn't an all-clear"
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium, color = if (clean) p.ok else p.warn)
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
-                            Text("${bt.size} Bluetooth devices" + (if (wifiIncluded) " and ${net.size - 1} network devices" else "") + " checked." +
-                                (if (!wifiIncluded) " Join the Wi-Fi to check the network too." else ""), style = MaterialTheme.typography.bodySmall)
+                            if (!complete) {
+                                Text(
+                                    buildString {
+                                        if (btOutcome != uk.jj.spyfind.ble.ScanOutcome.COMPLETE) append(
+                                            if (btOutcome == uk.jj.spyfind.ble.ScanOutcome.FAILED) "The Bluetooth check couldn't listen properly. " else "The Bluetooth check didn't finish. ")
+                                        if (wifiIncluded && netOutcome != uk.jj.spyfind.ble.ScanOutcome.COMPLETE) append("The Wi-Fi check didn't finish. ")
+                                        append("Results so far are shown below, but they aren't saved to History. Run the sweep again for a full check.")
+                                    },
+                                    style = MaterialTheme.typography.bodySmall, color = p.warn
+                                )
+                                btError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = p.danger, modifier = Modifier.padding(top = 6.dp)) }
+                                Spacer(Modifier.height(8.dp))
+                            }
+                            Text("${bt.size} Bluetooth devices" + (if (wifiIncluded) " and ${(net.size - 1).coerceAtLeast(0)} network devices" else "") + (if (complete) " checked." else " heard so far.") +
+                                (if (!wifiIncluded) " Not on Wi-Fi, so the network wasn't checked – join the Wi-Fi to check it too." else ""), style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(14.dp))
                             GhostButton("Sweep again", Modifier.fillMaxWidth(), Icons.Rounded.Refresh) { start() }
                         }

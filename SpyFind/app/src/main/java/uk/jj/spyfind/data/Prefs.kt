@@ -19,6 +19,8 @@ data class Settings(
     val watchOn: Boolean = false,
     val lastWatchCheck: Long = 0L,
     val lastWatchNear: Int = 0,
+    /** Why the last Tracker Watch check couldn't listen ("" when it could). */
+    val watchProblem: String = "",
     val lastSweep: Long = 0L,
     val lastSweepFlagged: Int = -1,
     val lockOn: Boolean = false,
@@ -44,6 +46,7 @@ class Prefs private constructor(ctx: Context) {
         watchOn = sp.getBoolean("watchOn", false),
         lastWatchCheck = sp.getLong("lastWatchCheck", 0L),
         lastWatchNear = sp.getInt("lastWatchNear", 0),
+        watchProblem = sp.getString("watchProblem", "") ?: "",
         lastSweep = sp.getLong("lastSweep", 0L),
         lastSweepFlagged = sp.getInt("lastSweepFlagged", -1),
         lockOn = sp.getBoolean("lockOn", false),
@@ -70,6 +73,7 @@ class Prefs private constructor(ctx: Context) {
             .putBoolean("watchOn", s.watchOn)
             .putLong("lastWatchCheck", s.lastWatchCheck)
             .putInt("lastWatchNear", s.lastWatchNear)
+            .putString("watchProblem", s.watchProblem)
             .putLong("lastSweep", s.lastSweep)
             .putInt("lastSweepFlagged", s.lastSweepFlagged)
             .putBoolean("lockOn", s.lockOn)

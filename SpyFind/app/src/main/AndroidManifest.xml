@@ -118,5 +118,9 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".watch.PruneReceiver"
+            android:exported="false" />
     </application>
 </manifest>

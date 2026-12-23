@@ -32,6 +32,7 @@ import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -60,6 +61,11 @@ class TrackerWatchService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     @Volatile private var cycleRunning = false
+    /** Set the moment the user turns Tracker Watch off; a cycle already under way then writes nothing more. */
+    @Volatile private var stopped = false
+    private var cycleJob: kotlinx.coroutines.Job? = null
+
+    private fun active() = !stopped && Prefs.get(this).now.watchOn
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -71,19 +77,26 @@ class TrackerWatchService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
+                stopped = true
+                cycleJob?.cancel()
+                stopScan()
                 Prefs.get(this).update { it.copy(watchOn = false) }
                 cancelAlarm(this)
                 running = false
+                SpyFindWidget.refresh(this)
+                PruneReceiver.schedule(this)
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
             ACTION_CYCLE -> {
                 if (!Prefs.get(this).now.watchOn) { stopSelf(); return START_NOT_STICKY }
+                stopped = false
                 if (!running && !promote()) return START_NOT_STICKY
                 if (!cycleRunning) runCycle()
             }
             else -> {
+                stopped = false
                 if (!promote()) return START_NOT_STICKY
                 if (!cycleRunning) runCycle()
             }
@@ -109,27 +122,32 @@ class TrackerWatchService : Service() {
         }
         running = true
         Prefs.get(this).update { it.copy(watchOn = true) }
+        SpyFindWidget.refresh(this)
         return true
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stopped = true
         running = false
         stopScan()
+        scope.cancel()
+        SpyFindWidget.refresh(this)
     }
 
     private fun runCycle() {
         cycleRunning = true
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SpyFind:watch").apply { acquire(60_000) }
-        scope.launch {
+        cycleJob = scope.launch {
             try {
                 cycle()
             } catch (_: Exception) {
             } finally {
+                stopScan()
                 runCatching { if (wl.isHeld) wl.release() }
                 cycleRunning = false
-                if (Prefs.get(this@TrackerWatchService).now.watchOn) scheduleNext(this@TrackerWatchService)
+                if (active()) scheduleNext(this@TrackerWatchService)
             }
         }
     }
@@ -146,13 +164,19 @@ class TrackerWatchService : Service() {
         db.pruneSightings(now - DAY_MS)
         found.clear()
 
-        val ad = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
-        if (ad == null || !ad.isEnabled) {
-            prefs.update { it.copy(lastWatchCheck = now, lastWatchNear = 0) }
-            notifyOngoing("Bluetooth is off – turn it on so Tracker Watch can listen.")
-            return
+        // When it can't listen, the last good check time is left alone and the problem is recorded,
+        // so no screen reports "nothing nearby" for a check that never happened.
+        fun cantListen(problem: String) {
+            if (!active()) return
+            prefs.update { it.copy(watchProblem = problem) }
+            notifyOngoing(problem)
         }
+        val ad = (getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+        if (ad == null || !ad.isEnabled) { cantListen("Bluetooth is off – turn it on so Tracker Watch can listen."); return }
+        val scanner = ad.bluetoothLeScanner ?: run { cantListen("Bluetooth scanning isn't available right now – Tracker Watch couldn't listen."); return }
+        var scanFailed = false
         val cb = object : ScanCallback() {
+            override fun onScanFailed(errorCode: Int) { scanFailed = true }
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val adv = AdvParser.parse(result.scanRecord?.bytes)
                 val t = Classifier.detectTracker(adv, (adv.localName ?: "").lowercase()) ?: return
@@ -163,10 +187,14 @@ class TrackerWatchService : Service() {
         }
         scanCb = cb
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
-        runCatching { ad.bluetoothLeScanner?.startScan(trackerFilters(), settings, cb) }
+        if (runCatching { scanner.startScan(trackerFilters(), settings, cb) }.isFailure) {
+            scanCb = null; cantListen("Android wouldn't let Tracker Watch listen – try turning Bluetooth off and on."); return
+        }
         val location = currentLocation()
         delay(SCAN_MS)
         stopScan()
+        if (scanFailed) { cantListen("Tracker Watch couldn't listen this time – try turning Bluetooth off and on."); return }
+        if (!active()) return
 
         val trusted = db.trusted.value
         val sens = prefs.now.sensitivity
@@ -176,6 +204,7 @@ class TrackerWatchService : Service() {
             db.addSighting(addr, ts, location?.latitude, location?.longitude, v.first, v.second.model, v.second.network.name, v.second.separated)
         }
         for ((addr, v) in near) {
+            if (!active()) return
             val res = FollowDetector.evaluate(db.sightings(addr, ts - DAY_MS), sens)
             if (!res.flagged) continue
             if (ts - db.lastAlertFor(addr) < 6 * 60 * 60_000L) continue
@@ -184,7 +213,8 @@ class TrackerWatchService : Service() {
             alertNotification(this, id, v.second.model, res.places, res.minutes)
         }
         db.notifyChanged()
-        prefs.update { it.copy(lastWatchCheck = ts, lastWatchNear = near.size) }
+        if (!active()) return
+        prefs.update { it.copy(lastWatchCheck = ts, lastWatchNear = near.size, watchProblem = "") }
         notifyOngoing(null)
     }
 
@@ -238,6 +268,7 @@ class TrackerWatchService : Service() {
     }
 
     private fun notifyOngoing(problem: String?) {
+        if (!active()) return // never repost "Tracker Watch is on" after it was turned off
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIF_ONGOING, ongoing(this, problem))
     }
@@ -320,7 +351,7 @@ class TrackerWatchService : Service() {
 
         fun ongoing(ctx: Context, problem: String? = null): Notification {
             val p = Prefs.get(ctx).now
-            val text = problem ?: if (p.lastWatchCheck == 0L) "Listening for trackers every 5 minutes."
+            val text = problem ?: p.watchProblem.ifEmpty { null } ?: if (p.lastWatchCheck == 0L) "Listening for trackers every 5 minutes."
             else {
                 val t = SimpleDateFormat("HH:mm", Locale.UK).format(Date(p.lastWatchCheck))
                 val n = p.lastWatchNear
@@ -342,7 +373,7 @@ class TrackerWatchService : Service() {
         }
 
         fun alertNotification(ctx: Context, id: Long, model: String, places: Int, minutes: Int) {
-            if (!Perms.hasNotifications(ctx)) return
+            if (!Perms.canAlert(ctx, CH_ALERTS)) return // the alert is still saved and shown in the app
             val n = NotificationCompat.Builder(ctx, CH_ALERTS)
                 .setSmallIcon(R.drawable.ic_notification)
                 .setContentTitle("A tracker may be following you")

@@ -50,6 +50,9 @@ object SpywareScanner {
     val results: StateFlow<List<AppVerdict>> = _results
     var checked = 0
         private set
+    private val _error = MutableStateFlow<String?>(null)
+    /** Set when the scan couldn't list the installed apps, so no verdict can be given. */
+    val error: StateFlow<String?> = _error
     private var job: Job? = null
 
     fun inject(list: List<AppVerdict>, total: Int) { _results.value = list; checked = total; _phase.value = ScanPhase.DONE; _progress.value = 1f }
@@ -68,10 +71,12 @@ object SpywareScanner {
             val body = c.inputStream.bufferedReader().use { it.readText() }
             val list = IndicatorList.parse(body)
             val now = indicators(ctx)
-            if (list.version > now.version && list.apps.size > 50) {
+            // An update must be usable: enough families that can actually be matched.
+            if (list.matchableCount < 50) return@runCatching "The downloaded list looked incomplete, so your current list was kept (${now.version})."
+            if (list.version > now.version) {
                 File(ctx.filesDir, "stalkerware.json").writeText(body)
                 Prefs.get(ctx).update { it.copy(indicatorsVersion = list.version) }
-                "Updated – the list now covers ${list.apps.size} stalkerware families (${list.version})."
+                "Updated – the list can now match ${list.matchableCount} stalkerware families (${list.version})."
             } else "You already have the latest list (${now.version})."
         }.getOrElse { "Couldn't reach torusapps.com. Check your internet connection and try again." }
     }
@@ -79,15 +84,25 @@ object SpywareScanner {
     fun start(ctx: Context) {
         if (_phase.value == ScanPhase.SCANNING) return
         val app = ctx.applicationContext
-        _phase.value = ScanPhase.SCANNING; _progress.value = 0f; _results.value = emptyList()
+        val previous = _results.value; val previousChecked = checked; val previousPhase = _phase.value
+        _phase.value = ScanPhase.SCANNING; _progress.value = 0f; _error.value = null
         job = scope.launch {
             val list = indicators(app)
             val pm = app.packageManager
             val flags = PackageManager.GET_PERMISSIONS or (if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES else 0)
-            val pkgs: List<PackageInfo> = runCatching {
+            val pkgs: List<PackageInfo>? = runCatching {
                 if (Build.VERSION.SDK_INT >= 33) pm.getInstalledPackages(PackageManager.PackageInfoFlags.of(flags.toLong()))
                 else @Suppress("DEPRECATION") pm.getInstalledPackages(flags)
-            }.getOrDefault(emptyList())
+            }.getOrNull()
+            // The list always contains at least SpyFind itself. Anything less means the check failed,
+            // and a failed check must never be shown or saved as "no spyware found".
+            if (pkgs == null || pkgs.none { it.packageName == app.packageName }) {
+                _results.value = previous; checked = previousChecked
+                _error.value = "SpyFind couldn't get the list of apps from Android, so nothing was checked. Try again in a moment."
+                _current.value = ""
+                _phase.value = if (previousPhase == ScanPhase.DONE) ScanPhase.DONE else ScanPhase.IDLE
+                return@launch
+            }
             val access = enabledAccessibility(app)
             val listeners = enabledListeners(app)
             val admins = (app.getSystemService(Context.DEVICE_POLICY_SERVICE) as DevicePolicyManager).activeAdmins?.map { it.packageName }?.toSet() ?: emptySet()
@@ -106,14 +121,16 @@ object SpywareScanner {
                 val granted = p.requestedPermissions?.filterIndexed { idx, _ ->
                     (p.requestedPermissionsFlags?.getOrNull(idx) ?: 0) and PackageInfo.REQUESTED_PERMISSION_GRANTED != 0
                 }?.toSet() ?: emptySet()
-                val installer = runCatching {
+                val installerLookup = runCatching {
                     if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(p.packageName).installingPackageName
                     else @Suppress("DEPRECATION") pm.getInstallerPackageName(p.packageName)
-                }.getOrNull()
+                }
+                val installer = installerLookup.getOrNull()
                 val facts = AppFacts(
                     p.packageName, label, system, installer, p.packageName in launchers, certs, granted,
                     access.any { it.startsWith(p.packageName + "/") }, p.packageName in admins,
-                    listeners.any { it.startsWith(p.packageName + "/") }, usageAccess(app, ai.uid, p.packageName), p.firstInstallTime
+                    listeners.any { it.startsWith(p.packageName + "/") }, usageAccess(app, ai.uid, p.packageName), p.firstInstallTime,
+                    installerKnown = installerLookup.isSuccess
                 )
                 out += AppRiskScorer.score(facts, list)
             }
@@ -122,13 +139,19 @@ object SpywareScanner {
             _results.value = sorted
             _current.value = ""
             _phase.value = ScanPhase.DONE
+            // One verdict per app, used for the screen, History and the PDF alike.
             val trusted = Db.get(app).trusted.value
-            val flagged = sorted.count { it.risk.rank >= Risk.MEDIUM.rank && "app:${it.facts.pkg}" !in trusted }
-            Db.get(app).saveScan("apps", sorted.filter { it.risk.rank >= Risk.LOW.rank }.map {
-                SavedDevice(it.facts.pkg, it.facts.label, "APP", it.knownAs, it.risk.name, it.score, it.facts.pkg, it.reasons)
-            }, flagged)
+            val effective = sorted.map { it to effectiveRisk(it, trusted) }
+            val flagged = effective.count { it.second.rank >= Risk.MEDIUM.rank }
+            Db.get(app).saveScan("apps", effective.filter { it.second.rank >= Risk.LOW.rank }.map { (v, r) ->
+                SavedDevice(v.facts.pkg, v.facts.label, "APP", v.knownAs, r.name, v.score, v.facts.pkg, v.reasons)
+            }, flagged, total = out.size)
         }
     }
+
+    /** Trust hides an app's warnings, except a match on the stalkerware list, which is always shown. */
+    fun effectiveRisk(v: AppVerdict, trusted: Map<String, *>): Risk =
+        if ("app:${v.facts.pkg}" in trusted && v.knownAs == null) Risk.NONE else v.risk
 
     private fun certSha1(p: PackageInfo): Set<String> = runCatching {
         val sigs = if (Build.VERSION.SDK_INT >= 28) p.signingInfo?.let { if (it.hasMultipleSigners()) it.apkContentsSigners else it.signingCertificateHistory }

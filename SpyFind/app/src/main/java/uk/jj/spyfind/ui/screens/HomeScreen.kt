@@ -111,7 +111,7 @@ fun HomeScreen(nav: (String) -> Unit) {
     val settings by Prefs.get(ctx).state.collectAsState()
     val changes by Db.get(ctx).changes.collectAsState()
     val alerts by produceState(0, changes) {
-        val loaded = withContext(Dispatchers.IO) { Db.get(ctx).alerts().count { !it.dismissed } }
+        val loaded = withContext(Dispatchers.IO) { Db.get(ctx).activeAlertCount() }
         value = loaded
     }
     val enter = remember { Animatable(0f) }
@@ -161,9 +161,10 @@ fun HomeScreen(nav: (String) -> Unit) {
                     Text("Tracker Watch", style = MaterialTheme.typography.labelMedium, color = p.muted)
                 }
                 Spacer(Modifier.height(10.dp))
-                Text(if (settings.watchOn) "On" else "Off", style = MaterialTheme.typography.headlineMedium,
-                    color = if (settings.watchOn) p.ok else p.text)
-                Text(if (settings.watchOn) "Watching for trackers" else "Tap to protect yourself", style = MaterialTheme.typography.bodySmall)
+                val watchProblem = settings.watchOn && settings.watchProblem.isNotEmpty()
+                Text(if (!settings.watchOn) "Off" else if (watchProblem) "Paused" else "On", style = MaterialTheme.typography.headlineMedium,
+                    color = if (watchProblem) p.warn else if (settings.watchOn) p.ok else p.text)
+                Text(if (!settings.watchOn) "Tap to protect yourself" else if (watchProblem) "Can't listen – tap to see why" else "Watching for trackers", style = MaterialTheme.typography.bodySmall)
             }
             SfCard(Modifier.weight(1f), onClick = { nav("watch") }, highlight = if (alerts > 0) p.danger else null) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,7 +174,14 @@ fun HomeScreen(nav: (String) -> Unit) {
                 }
                 Spacer(Modifier.height(10.dp))
                 Text("$alerts", style = MaterialTheme.typography.headlineMedium, color = if (alerts > 0) p.danger else p.text)
-                Text(if (alerts > 0) "Tap to review" else "Nothing following you", style = MaterialTheme.typography.bodySmall)
+                // "Nothing following you" is only said after Tracker Watch has actually listened.
+                Text(when {
+                    alerts > 0 -> "Tap to review"
+                    !settings.watchOn -> "Tracker Watch is off"
+                    settings.watchProblem.isNotEmpty() -> "Not listening right now"
+                    settings.lastWatchCheck == 0L -> "No check yet"
+                    else -> "Nothing following you"
+                }, style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -201,7 +209,7 @@ fun HomeScreen(nav: (String) -> Unit) {
                         }
                         Spacer(Modifier.height(12.dp))
                         Text(t.title, style = MaterialTheme.typography.titleSmall)
-                        Text(t.sub, style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                        Text(t.sub, style = MaterialTheme.typography.bodySmall, maxLines = 3)
                     }
                 }
                 if (pair.size == 1) Spacer(Modifier.weight(1f))

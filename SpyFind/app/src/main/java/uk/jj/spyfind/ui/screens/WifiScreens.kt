@@ -94,8 +94,7 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-private fun netKey(ip: String) = "net:$ip"
-private fun NetDevice.risk(trusted: Map<String, TrustedDevice>) = if (netKey(ev.ip) in trusted) Risk.NONE else cls.risk
+private fun NetDevice.risk(trusted: Map<String, TrustedDevice>) = if (NetScanner.isTrusted(this, trusted)) Risk.NONE else cls.risk
 
 @Composable
 fun WifiScanScreen(autoStart: Boolean, onBack: (() -> Unit)?, nav: (String) -> Unit) {
@@ -108,21 +107,21 @@ fun WifiScanScreen(autoStart: Boolean, onBack: (() -> Unit)?, nav: (String) -> U
     val stage by NetScanner.stage.collectAsState()
     val info by NetScanner.info.collectAsState()
     val trusted by Db.get(ctx).trusted.collectAsState()
+    val dbChanges by Db.get(ctx).changes.collectAsState()
+    val outcome by NetScanner.outcome.collectAsState()
     val blocker = wifiBlocker()
     var autoDone by rememberSaveable { mutableStateOf(false) }
 
     fun start() { if (!NetScanner.start(ctx)) Toast.makeText(ctx, "Connect to Wi-Fi first.", Toast.LENGTH_SHORT).show() }
     LaunchedEffect(blocker) { if (autoStart && !autoDone && blocker == null && phase != ScanPhase.SCANNING) { autoDone = true; start() } }
 
-    val sorted = remember(devices, trusted) {
+    val sorted = remember(devices, trusted, dbChanges) {
         devices.values.filter { !it.ev.isSelf }.sortedWith(compareByDescending<NetDevice> { it.risk(trusted).rank }.thenBy { it.cls.kind.ordinal })
     }
     val flagged = sorted.filter { it.risk(trusted).rank >= Risk.MEDIUM.rank }
     val rest = sorted.filter { it.risk(trusted).rank < Risk.MEDIUM.rank }
 
-    LaunchedEffect(phase) {
-        if (phase == ScanPhase.DONE) withContext(Dispatchers.IO) { uk.jj.spyfind.data.Saver.wifi(ctx) }
-    }
+    // Completed scans are saved by the scanner itself, even if this screen was left.
 
     Column(Modifier.fillMaxSize()) {
         TopBar("Wi-Fi camera scan", onBack) {
@@ -156,18 +155,22 @@ fun WifiScanScreen(autoStart: Boolean, onBack: (() -> Unit)?, nav: (String) -> U
                     }
                     phase == ScanPhase.DONE -> {
                         val bad = flagged.size + hotspots.count { it.verdict.risk.rank >= 2 }
-                        SfCard(Modifier.fillMaxWidth(), highlight = if (bad > 0) p.warn else p.ok) {
+                        val complete = outcome == uk.jj.spyfind.ble.ScanOutcome.COMPLETE
+                        val clean = complete && bad == 0
+                        SfCard(Modifier.fillMaxWidth(), highlight = if (clean) p.ok else p.warn) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                IconTile(if (bad > 0) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle, if (bad > 0) p.warn else p.ok, 52.dp)
+                                IconTile(if (clean) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber, if (clean) p.ok else p.warn, 52.dp)
                                 Spacer(Modifier.width(14.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text("Network checked", style = MaterialTheme.typography.titleLarge)
-                                    Text(if (bad == 0) "No cameras found on this network" else if (bad == 1) "1 thing needs a look" else "$bad things need a look",
-                                        style = MaterialTheme.typography.bodyMedium, color = if (bad > 0) p.warn else p.ok)
+                                    Text(if (complete) "Network checked" else "Scan stopped early", style = MaterialTheme.typography.titleLarge)
+                                    Text(if (bad == 1) "1 thing needs a look" else if (bad > 1) "$bad things need a look"
+                                        else if (complete) "No cameras found on this network" else "Not a full check – this isn't an all-clear",
+                                        style = MaterialTheme.typography.bodyMedium, color = if (clean) p.ok else p.warn)
                                 }
                             }
                             Spacer(Modifier.height(10.dp))
-                            Text(if (bad > 0) "Each one is listed below with the reason it was flagged."
+                            Text(if (!complete) "Only what was found before it stopped is listed, and this result isn't saved to History. Scan again for a full check."
+                                else if (bad > 0) "Each one is listed below with the reason it was flagged."
                                 else "${sorted.size} devices checked. A camera that records to a memory card without Wi-Fi won't show here – use the lens and infrared finders too.",
                                 style = MaterialTheme.typography.bodySmall)
                             Spacer(Modifier.height(14.dp))
@@ -202,7 +205,7 @@ fun WifiScanScreen(autoStart: Boolean, onBack: (() -> Unit)?, nav: (String) -> U
 private fun NetRow(d: NetDevice, trusted: Map<String, TrustedDevice>, onClick: () -> Unit) {
     val p = SF.c
     val r = d.risk(trusted)
-    val isTrusted = netKey(d.ev.ip) in trusted
+    val isTrusted = NetScanner.isTrusted(d, trusted)
     SfCard(Modifier.fillMaxWidth().padding(bottom = 10.dp), onClick = onClick, padding = 14.dp, highlight = if (!isTrusted && r.rank >= 2) p.risk(r) else null) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconTile(kindIcon(d.cls.kind), if (isTrusted) p.ok else if (r == Risk.NONE) p.accent else p.risk(r), 44.dp)
@@ -278,11 +281,12 @@ fun NetDeviceScreen(ip: String, onBack: () -> Unit) {
     val p = SF.c
     val devices by NetScanner.devices.collectAsState()
     val trusted by Db.get(ctx).trusted.collectAsState()
+    Db.get(ctx).changes.collectAsState().value // refresh when a session-only trust changes
     val d = devices[ip]
     Column(Modifier.fillMaxSize()) {
         TopBar("Network device", onBack)
         if (d == null) { Text("This device is no longer in the list. Scan again.", modifier = Modifier.padding(24.dp), color = p.muted); return@Column }
-        val isTrusted = netKey(ip) in trusted
+        val isTrusted = NetScanner.isTrusted(d, trusted)
         val r = d.risk(trusted)
         val tint = if (isTrusted) p.ok else if (r == Risk.NONE) p.accent else p.risk(r)
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).navigationBarsPadding()) {
@@ -341,10 +345,11 @@ fun NetDeviceScreen(ip: String, onBack: () -> Unit) {
                 }
             }
             Spacer(Modifier.height(20.dp))
-            if (isTrusted) GhostButton("Remove from trusted", Modifier.fillMaxWidth(), Icons.Rounded.RemoveModerator, p.muted) { Db.get(ctx).untrust(netKey(ip)) }
+            if (isTrusted) GhostButton("Remove from trusted", Modifier.fillMaxWidth(), Icons.Rounded.RemoveModerator, p.muted) { NetScanner.untrust(ctx, d) }
             else GhostButton("It's mine – trust it", Modifier.fillMaxWidth(), Icons.Rounded.VerifiedUser, p.ok) {
-                Db.get(ctx).trust(netKey(ip), d.cls.title, d.cls.kind.name)
-                Toast.makeText(ctx, "Trusted – it won't be flagged again on this network.", Toast.LENGTH_SHORT).show()
+                val saved = NetScanner.trust(ctx, d)
+                Toast.makeText(ctx, if (saved) "Trusted – this device won't be flagged again on this network."
+                    else "Trusted until SpyFind closes. Android didn't say which network this is, so the trust isn't kept.", Toast.LENGTH_LONG).show()
             }
             Spacer(Modifier.height(28.dp))
         }

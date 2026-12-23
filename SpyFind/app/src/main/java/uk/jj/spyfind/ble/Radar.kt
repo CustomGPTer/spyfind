@@ -53,6 +53,9 @@ data class SeenDevice(
 
 enum class ScanPhase { IDLE, SCANNING, DONE }
 
+/** How the last run ended. Only COMPLETE may be shown or saved as a finished check. */
+enum class ScanOutcome { NONE, COMPLETE, CANCELLED, FAILED }
+
 /** Runs Bluetooth sweeps (BLE + classic discovery) and the hot/cold finder. */
 @SuppressLint("MissingPermission")
 object Radar {
@@ -66,6 +69,12 @@ object Radar {
     val progress: StateFlow<Float> = _progress
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
+    private val _outcome = MutableStateFlow(ScanOutcome.NONE)
+    val outcome: StateFlow<ScanOutcome> = _outcome
+    /** The mode the current or last sweep actually ran in (true = trackers only). */
+    private val _mode = MutableStateFlow(false)
+    val mode: StateFlow<Boolean> = _mode
+    @Volatile private var runFailed = false
 
     private val filters = HashMap<String, SignalFilter>()
     private val btDevices = HashMap<String, BluetoothDevice>()
@@ -90,6 +99,7 @@ object Radar {
         override fun onScanResult(callbackType: Int, result: ScanResult) = onResult(result)
         override fun onBatchScanResults(results: MutableList<ScanResult>) = results.forEach { onResult(it) }
         override fun onScanFailed(errorCode: Int) {
+            runFailed = true
             _error.value = "Bluetooth scan couldn't start (code $errorCode). Turn Bluetooth off and on, then try again."
         }
     }
@@ -141,22 +151,30 @@ object Radar {
     }
 
     /** Starts a timed sweep. Returns false if Bluetooth isn't available. */
-    fun startSweep(ctx: Context, onlyTrackers: Boolean = false, durationMs: Long = SWEEP_MS): Boolean {
+    fun startSweep(ctx: Context, onlyTrackers: Boolean = false, durationMs: Long = SWEEP_MS, group: Long = uk.jj.spyfind.data.Saver.newGroup()): Boolean {
         val app = ctx.applicationContext
         appCtx = app
         val ad = adapter(app) ?: return false
         if (!ad.isEnabled) return false
+        // Finish any earlier sweep first, so its timer can't end this one early.
+        sweepJob?.cancel(); sweepJob = null
         stopInternal()
         sweepId++
+        val runId = sweepId
         _error.value = null
+        runFailed = false
+        _outcome.value = ScanOutcome.NONE
         trackersOnly = onlyTrackers
+        _mode.value = onlyTrackers
         filters.clear(); btDevices.clear()
         _devices.value = emptyMap()
         _phase.value = ScanPhase.SCANNING
         _progress.value = 0f
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).setReportDelay(0).build()
-        runCatching { ad.bluetoothLeScanner?.startScan(null, settings, callback) }
-            .onFailure { _error.value = "Bluetooth scan was blocked: ${it.message}" }
+        val le = ad.bluetoothLeScanner
+        if (le == null) { runFailed = true; _error.value = "Bluetooth scanning isn't available right now. Turn Bluetooth off and on, then try again." }
+        else runCatching { le.startScan(null, settings, callback) }
+            .onFailure { runFailed = true; _error.value = "Bluetooth scan was blocked: ${it.message}" }
         if (!onlyTrackers) runCatching { registerClassic(app); ad.startDiscovery() }
         sweepJob = scope.launch {
             val start = System.currentTimeMillis()
@@ -166,21 +184,33 @@ object Radar {
                 if (p >= 1f) break
                 delay(100)
             }
+            if (runId != sweepId) return@launch
             stopInternal()
+            sweepJob = null
+            _outcome.value = if (runFailed) ScanOutcome.FAILED else ScanOutcome.COMPLETE
             _phase.value = ScanPhase.DONE
+            // Saved here, not by a screen, so a finished sweep is kept even if the user left.
+            if (_outcome.value == ScanOutcome.COMPLETE) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { uk.jj.spyfind.data.Saver.bluetooth(app, onlyTrackers, runId, group) }
+                }
+            }
         }
         return true
     }
 
     fun cancelSweep() {
+        val wasRunning = sweepJob != null
         sweepJob?.cancel(); sweepJob = null
         stopInternal()
+        if (wasRunning) _outcome.value = ScanOutcome.CANCELLED
         _phase.value = if (_devices.value.isEmpty()) ScanPhase.IDLE else ScanPhase.DONE
     }
 
     /** Test hook: show a prepared set of devices (used for screenshots). */
     fun inject(list: List<SeenDevice>, phase: ScanPhase, progress: Float = 1f) {
         _devices.value = list.associateBy { it.address }; _phase.value = phase; _progress.value = progress
+        _outcome.value = if (phase == ScanPhase.DONE) ScanOutcome.COMPLETE else ScanOutcome.NONE
     }
 
     fun reset() { if (_phase.value != ScanPhase.SCANNING) _phase.value = ScanPhase.IDLE }

@@ -212,7 +212,16 @@ fun TrustedScreen(onBack: () -> Unit) {
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
                             Text(t.label, style = MaterialTheme.typography.titleSmall)
-                            Text("${t.address} · added ${Fmt.dayLabel(t.added)}", style = MaterialTheme.typography.bodySmall)
+                            val legacy = t.address.startsWith("net:")
+                            val where = when {
+                                t.address.startsWith("net2|") -> t.address.split('|').let { parts -> "Wi-Fi ${parts.getOrNull(1)?.substringBefore('@') ?: ""} · ${parts.getOrNull(2) ?: ""}" }
+                                legacy -> "Wi-Fi address ${t.address.removePrefix("net:")}"
+                                t.address.startsWith("app:") -> t.address.removePrefix("app:")
+                                else -> t.address
+                            }
+                            Text("$where · added ${Fmt.dayLabel(t.added)}", style = MaterialTheme.typography.bodySmall)
+                            if (legacy) Text("Older trust tied only to an address, so it no longer hides anything. Remove it and trust the device again from a Wi-Fi scan.",
+                                style = MaterialTheme.typography.bodySmall, color = p.warn)
                         }
                         IconButton(onClick = { db.untrust(t.address) }) { Icon(Icons.Rounded.DeleteOutline, "Remove", tint = p.muted) }
                     }

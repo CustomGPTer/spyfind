@@ -131,8 +131,10 @@ class MainActivity : FragmentActivity() {
     override fun onStart() {
         super.onStart()
         val lm = uk.jj.spyfind.data.LockManager
-        if (Prefs.get(this).now.lockOn && lm.unlocked && lm.backgroundAt > 0 && System.currentTimeMillis() - lm.backgroundAt > lm.RELOCK_MS) {
-            lm.unlocked = false; relock.value++
+        if (Prefs.get(this).now.lockOn) {
+            if (lm.unlocked && lm.backgroundAt > 0 && System.currentTimeMillis() - lm.backgroundAt > lm.RELOCK_MS) lm.unlocked = false
+            // Also covers a fresh process, where the unlock flag starts false.
+            if (!lm.unlocked) relock.value++
         }
     }
 
@@ -157,9 +159,22 @@ private fun AppRoot(skipOpening: Boolean, pendingRoute: MutableStateFlow<String?
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val prefs = Prefs.get(ctx)
     val lm = uk.jj.spyfind.data.LockManager
-    var stage by rememberSaveable { mutableStateOf(if (skipOpening) (if (lm.needsUnlock(ctx)) Stage.LOCK else Stage.MAIN) else Stage.OPENING) }
+    // A restored screen never skips the lock: after Android recreates the process the
+    // in-memory unlock is gone, so a saved MAIN comes back as LOCK until the PIN is entered.
+    val stageSaver = remember {
+        androidx.compose.runtime.saveable.Saver<androidx.compose.runtime.MutableState<Stage>, String>(
+            save = { it.value.name },
+            restore = { saved ->
+                val st = runCatching { Stage.valueOf(saved) }.getOrDefault(Stage.MAIN)
+                mutableStateOf(if (st == Stage.MAIN && lm.needsUnlock(ctx)) Stage.LOCK else st)
+            }
+        )
+    }
+    var stage by rememberSaveable(saver = stageSaver) { mutableStateOf(if (skipOpening) (if (lm.needsUnlock(ctx)) Stage.LOCK else Stage.MAIN) else Stage.OPENING) }
+    // Every return to the foreground re-checks the live lock state as well.
+    LaunchedEffect(stage) { if (stage == Stage.MAIN && lm.needsUnlock(ctx)) stage = Stage.LOCK }
     val relockTick by relock.collectAsState()
-    LaunchedEffect(relockTick) { if (relockTick > 0 && lm.needsUnlock(ctx)) stage = Stage.LOCK }
+    LaunchedEffect(relockTick) { if (relockTick > 0 && stage == Stage.MAIN && lm.needsUnlock(ctx)) stage = Stage.LOCK }
     val wantWatch by turnOnWatch.collectAsState()
     LaunchedEffect(wantWatch, stage) {
         if (wantWatch && stage == Stage.MAIN) {

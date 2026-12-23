@@ -3,6 +3,8 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.spyfind.ui.screens
 
+import androidx.compose.foundation.layout.requiredSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -72,10 +74,13 @@ fun IntroScreen(onFinish: () -> Unit) {
                 Text("Skip", style = MaterialTheme.typography.labelLarge, color = p.muted,
                     modifier = Modifier.clip(RoundedCornerShape(50)).clickable { onFinish() }.padding(horizontal = 14.dp, vertical = 8.dp))
             }
+            // On short windows the artwork shrinks and the page scrolls, so no text is ever cut off.
+            val screenH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
+            val art = when { screenH < 560 -> 140.dp; screenH < 700 -> 200.dp; else -> 270.dp }
             HorizontalPager(pager, Modifier.weight(1f)) { page ->
                 val offset = ((pager.currentPage - page) + pager.currentPageOffsetFraction).absoluteValue
                 Column(
-                    Modifier.fillMaxSize().padding(horizontal = 30.dp).graphicsLayer {
+                    Modifier.fillMaxSize().verticalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 30.dp).graphicsLayer {
                         alpha = 1f - offset.coerceIn(0f, 1f) * 0.6f
                         val s = 1f - offset.coerceIn(0f, 1f) * 0.08f
                         scaleX = s; scaleY = s
@@ -83,14 +88,17 @@ fun IntroScreen(onFinish: () -> Unit) {
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center
                 ) {
-                    Box(Modifier.size(270.dp), contentAlignment = Alignment.Center) { Illustration(page) }
-                    Spacer(Modifier.height(36.dp))
+                    Box(Modifier.size(art), contentAlignment = Alignment.Center) {
+                        // The artwork is drawn at full size and scaled down to fit the space.
+                        Box(Modifier.requiredSize(270.dp).graphicsLayer { val k = art.value / 270f; scaleX = k; scaleY = k }, contentAlignment = Alignment.Center) { Illustration(page) }
+                    }
+                    Spacer(Modifier.height(if (screenH < 560) 16.dp else 36.dp))
                     Text(slides[page].title, style = MaterialTheme.typography.headlineLarge, textAlign = TextAlign.Center)
                     Spacer(Modifier.height(14.dp))
                     Text(slides[page].body, style = MaterialTheme.typography.bodyLarge, color = p.muted, textAlign = TextAlign.Center)
                 }
             }
-            Row(Modifier.fillMaxWidth().padding(vertical = 18.dp), horizontalArrangement = Arrangement.Center) {
+            Row(Modifier.fillMaxWidth().padding(vertical = if (screenH < 560) 8.dp else 18.dp), horizontalArrangement = Arrangement.Center) {
                 repeat(slides.size) { i ->
                     val w by animateDpAsState(if (pager.currentPage == i) 28.dp else 8.dp, label = "dot")
                     Box(

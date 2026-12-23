@@ -69,6 +69,38 @@ object NetScanner {
     var scanId = 0L
         private set
     var savedScanId = -1L
+    private val _outcome = MutableStateFlow(uk.jj.spyfind.ble.ScanOutcome.NONE)
+    val outcome: StateFlow<uk.jj.spyfind.ble.ScanOutcome> = _outcome
+
+    /** Devices trusted only until SpyFind closes, used when the network can't be identified. */
+    private val sessionTrusted = ConcurrentHashMap.newKeySet<String>()
+
+    /** The network being checked: its name and gateway. Null when Android hides the name. */
+    private fun networkId(): String? = _info.value?.let { i -> i.ssid?.let { "$it@${i.gateway ?: ""}" } }
+
+    /**
+     * Trust belongs to one device on one identified network, never to an address alone,
+     * so a different device that later gets the same address is still checked.
+     */
+    fun trustKey(d: NetDevice): String {
+        val net = networkId()
+        return if (net == null) "netsession|${d.ev.ip}|${d.cls.title}" else "net2|$net|${d.ev.ip}|${d.cls.title}"
+    }
+
+    fun isTrusted(d: NetDevice, trusted: Map<String, *>): Boolean { val k = trustKey(d); return k in trusted || k in sessionTrusted }
+
+    /** Returns true if the trust was saved, false if it only lasts for this session. */
+    fun trust(ctx: Context, d: NetDevice): Boolean {
+        val k = trustKey(d)
+        return if (k.startsWith("netsession|")) { sessionTrusted += k; uk.jj.spyfind.data.Db.get(ctx).notifyChanged(); false }
+        else { uk.jj.spyfind.data.Db.get(ctx).trust(k, d.cls.title, d.cls.kind.name); true }
+    }
+
+    fun untrust(ctx: Context, d: NetDevice) {
+        val k = trustKey(d)
+        sessionTrusted -= k
+        uk.jj.spyfind.data.Db.get(ctx).untrust(k)
+    }
 
     private var job: Job? = null
     private val evidence = ConcurrentHashMap<String, NetEvidence>()
@@ -88,27 +120,39 @@ object NetScanner {
         return NetInfo(ssid, la.address.hostAddress!!, la.prefixLength, gw, net)
     }
 
-    private fun put(ip: String, e: NetEvidence) {
-        val merged = evidence[ip]?.merge(e) ?: e
-        evidence[ip] = merged
-        firstSeen.putIfAbsent(ip, System.currentTimeMillis())
-        _devices.value = _devices.value + (ip to NetDevice(merged, NetClassifier.classify(merged), firstSeen[ip]!!))
+    private val putLock = Any()
+
+    /** Merges new evidence. Serialised, because many workers report at once and none may be lost. */
+    private fun put(ip: String, e: NetEvidence, run: Long = scanId) {
+        synchronized(putLock) {
+            if (run != scanId) return // a stale worker from an earlier run
+            val merged = evidence[ip]?.merge(e) ?: e
+            evidence[ip] = merged
+            firstSeen.putIfAbsent(ip, System.currentTimeMillis())
+            _devices.value = _devices.value + (ip to NetDevice(merged, NetClassifier.classify(merged), firstSeen[ip]!!))
+        }
     }
 
     /** Test hook for screenshots. */
     fun inject(list: List<NetEvidence>, hs: List<HotspotFound>, phase: ScanPhase, info: NetInfo?) {
         _devices.value = list.associate { it.ip to NetDevice(it, NetClassifier.classify(it), System.currentTimeMillis()) }
         _hotspots.value = hs; _phase.value = phase; _info.value = info; _progress.value = if (phase == ScanPhase.DONE) 1f else 0.6f
+        _outcome.value = if (phase == ScanPhase.DONE) uk.jj.spyfind.ble.ScanOutcome.COMPLETE else uk.jj.spyfind.ble.ScanOutcome.NONE
         _stage.value = "Checking every device for camera ports"
     }
 
-    fun start(ctx: Context): Boolean {
+    fun start(ctx: Context, group: Long = uk.jj.spyfind.data.Saver.newGroup()): Boolean {
         val app = ctx.applicationContext
         val info = networkInfo(app) ?: return false
         cancel()
-        scanId++
-        evidence.clear(); firstSeen.clear()
-        _devices.value = emptyMap(); _hotspots.value = emptyList()
+        val run: Long
+        synchronized(putLock) {
+            scanId++
+            run = scanId
+            evidence.clear(); firstSeen.clear()
+            _devices.value = emptyMap(); _hotspots.value = emptyList()
+        }
+        _outcome.value = uk.jj.spyfind.ble.ScanOutcome.NONE
         _info.value = info
         _phase.value = ScanPhase.SCANNING
         _progress.value = 0f
@@ -136,8 +180,12 @@ object NetScanner {
                 _stage.value = "Testing video streams and web pages"
                 fingerprint(info.network)
                 hotspotJob.join()
+                if (run != scanId) return@launch
                 _progress.value = 1f
+                _outcome.value = uk.jj.spyfind.ble.ScanOutcome.COMPLETE
                 _phase.value = ScanPhase.DONE
+                // Saved here, not by a screen, so a finished scan is kept even if the user left.
+                runCatching { uk.jj.spyfind.data.Saver.wifi(app, run, group) }
             } finally {
                 runCatching { lock.release() }
             }
@@ -147,7 +195,10 @@ object NetScanner {
 
     fun cancel() {
         job?.cancel(); job = null
-        if (_phase.value == ScanPhase.SCANNING) _phase.value = if (_devices.value.size > 2) ScanPhase.DONE else ScanPhase.IDLE
+        if (_phase.value == ScanPhase.SCANNING) {
+            _outcome.value = uk.jj.spyfind.ble.ScanOutcome.CANCELLED
+            _phase.value = if (_devices.value.size > 2) ScanPhase.DONE else ScanPhase.IDLE
+        }
     }
 
     fun reset() { if (_phase.value != ScanPhase.SCANNING) _phase.value = ScanPhase.IDLE }

@@ -72,8 +72,16 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
     }
 
     // ---- Room / car sweeps (checklist state is stored as JSON) ----
+    @Synchronized
     fun saveSweep(id: Long, kind: String, place: String, json: String, done: Boolean): Long {
-        val cv = ContentValues().apply { put("kind", kind); put("place", place); put("json", json); put("done", if (done) 1 else 0) }
+        // Scans linked to this sweep live in the stored JSON; keep them when the checklist is saved.
+        val merged = if (id > 0) runCatching {
+            val old = sweep(id)?.json?.let { JSONObject(it) }?.optJSONArray("scans")
+            val o = JSONObject(json)
+            if (old != null && !o.has("scans")) o.put("scans", old)
+            o.toString()
+        }.getOrDefault(json) else json
+        val cv = ContentValues().apply { put("kind", kind); put("place", place); put("json", merged); put("done", if (done) 1 else 0) }
         val out = if (id > 0) { writableDatabase.update("sweeps", cv, "id=?", arrayOf(id.toString())); id }
         else writableDatabase.insert("sweeps", null, cv.apply { put("ts", System.currentTimeMillis()) })
         bump(); return out
@@ -83,13 +91,16 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
 
     fun sweeps(): List<SweepRow> {
         val out = ArrayList<SweepRow>()
-        readableDatabase.rawQuery("SELECT id,ts,kind,place,json,done FROM sweeps ORDER BY ts DESC LIMIT 200", null).use { c ->
+        readableDatabase.rawQuery("SELECT id,ts,kind,place,json,done FROM sweeps ORDER BY ts DESC", null).use { c ->
             while (c.moveToNext()) out += SweepRow(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3) ?: "", c.getString(4) ?: "{}", c.getInt(5) == 1)
         }
         return out
     }
 
-    fun sweep(id: Long): SweepRow? = sweeps().firstOrNull { it.id == id }
+    fun sweep(id: Long): SweepRow? =
+        readableDatabase.rawQuery("SELECT id,ts,kind,place,json,done FROM sweeps WHERE id=?", arrayOf(id.toString())).use { c ->
+            if (c.moveToFirst()) SweepRow(c.getLong(0), c.getLong(1), c.getString(2), c.getString(3) ?: "", c.getString(4) ?: "{}", c.getInt(5) == 1) else null
+        }
 
     fun deleteSweep(id: Long) { writableDatabase.delete("sweeps", "id=?", arrayOf(id.toString())); bump() }
 
@@ -106,9 +117,16 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
         writableDatabase.update("guard_events", ContentValues().apply { put("ended", System.currentTimeMillis()) }, "id=?", arrayOf(id.toString())); bump()
     }
 
+    /** Closes events still open when monitoring stopped. They're marked interrupted (ended = -1), not "on now". */
+    fun closeOpenGuardEvents() {
+        writableDatabase.update("guard_events", ContentValues().apply { put("ended", -1L) }, "ended=0", null); bump()
+    }
+
     fun guardEvents(): List<GuardEvent> {
         val out = ArrayList<GuardEvent>()
-        readableDatabase.rawQuery("SELECT id,ts,what,ended FROM guard_events ORDER BY ts DESC LIMIT 200", null).use { c ->
+        // The 30-day limit is applied when reading too, not only when a new event arrives.
+        val cutoff = System.currentTimeMillis() - 30L * 24 * 3600_000
+        readableDatabase.rawQuery("SELECT id,ts,what,ended FROM guard_events WHERE ts>=? ORDER BY ts DESC LIMIT 200", arrayOf(cutoff.toString())).use { c ->
             while (c.moveToNext()) out += GuardEvent(c.getLong(0), c.getLong(1), c.getString(2), c.getLong(3))
         }
         return out
@@ -139,10 +157,11 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
     }
 
     // ---- Scan history ----
-    fun saveScan(type: String, devices: List<SavedDevice>, flagged: Int): Long {
+    /** [total] is how many things were checked, which can be more than the rows listed. */
+    fun saveScan(type: String, devices: List<SavedDevice>, flagged: Int, total: Int = devices.size): Long {
         val arr = JSONArray().apply { devices.forEach { put(it.toJson()) } }
         val id = writableDatabase.insert("scans", null, ContentValues().apply {
-            put("ts", System.currentTimeMillis()); put("type", type); put("total", devices.size)
+            put("ts", System.currentTimeMillis()); put("type", type); put("total", total)
             put("flagged", flagged); put("json", arr.toString())
         })
         bump(); return id
@@ -168,11 +187,48 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
     fun deleteScan(id: Long) { writableDatabase.delete("scans", "id=?", arrayOf(id.toString())); bump() }
     fun clearScans() { writableDatabase.delete("scans", null, null); writableDatabase.delete("sweeps", null, null); bump() }
 
-    /** Latest saved scan of a type, for reports. */
-    fun latestScan(type: String, since: Long): Pair<ScanRecordRow, List<SavedDevice>>? {
-        readableDatabase.rawQuery("SELECT id FROM scans WHERE type=? AND ts>=? ORDER BY ts DESC LIMIT 1", arrayOf(type, since.toString())).use { c ->
-            return if (c.moveToFirst()) scan(c.getLong(0)) else null
+    /** Latest saved scan of a type inside a time window, skipping scans already linked to another sweep. */
+    fun latestScanId(type: String, since: Long, until: Long, exclude: Set<Long>): Long? {
+        readableDatabase.rawQuery("SELECT id FROM scans WHERE type=? AND ts>=? AND ts<=? ORDER BY ts DESC", arrayOf(type, since.toString(), until.toString())).use { c ->
+            while (c.moveToNext()) { val id = c.getLong(0); if (id !in exclude) return id }
         }
+        return null
+    }
+
+    /** Scan ids already linked to room or car sweeps other than [except]. */
+    fun linkedScanIds(except: Long): Set<Long> {
+        val out = HashSet<Long>()
+        readableDatabase.rawQuery("SELECT id,json FROM sweeps WHERE id<>?", arrayOf(except.toString())).use { c ->
+            while (c.moveToNext()) runCatching {
+                JSONObject(c.getString(1) ?: "{}").optJSONArray("scans")?.let { a -> for (i in 0 until a.length()) out += a.getLong(i) }
+            }
+        }
+        return out
+    }
+
+    /** Links a finished scan to the room or car sweep it was run from. */
+    @Synchronized
+    fun linkScanToSweep(sweepId: Long, scanId: Long) {
+        val row = sweep(sweepId) ?: return
+        val o = runCatching { JSONObject(row.json) }.getOrDefault(JSONObject())
+        val arr = o.optJSONArray("scans") ?: JSONArray()
+        arr.put(scanId); o.put("scans", arr)
+        writableDatabase.update("sweeps", ContentValues().apply { put("json", o.toString()) }, "id=?", arrayOf(id(sweepId)))
+    }
+
+    private fun id(v: Long) = v.toString()
+
+    /** Scan ids linked to one sweep. */
+    fun sweepScanIds(sweepId: Long): List<Long> = runCatching {
+        JSONObject(sweep(sweepId)?.json ?: "{}").optJSONArray("scans")?.let { a -> List(a.length()) { a.getLong(it) } } ?: emptyList()
+    }.getOrDefault(emptyList())
+
+    @Synchronized
+    fun setSweepScans(id: Long, scanIds: List<Long>) {
+        val row = sweep(id) ?: return
+        val o = runCatching { JSONObject(row.json) }.getOrDefault(JSONObject())
+        o.put("scans", JSONArray(scanIds))
+        writableDatabase.update("sweeps", ContentValues().apply { put("json", o.toString()) }, "id=?", arrayOf(id.toString()))
     }
 
     // ---- Tracker Watch sightings ----
@@ -184,9 +240,9 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
         })
     }
 
-    fun sightings(key: String, since: Long): List<Sighting> {
+    fun sightings(key: String, since: Long, until: Long = Long.MAX_VALUE): List<Sighting> {
         val out = ArrayList<Sighting>()
-        readableDatabase.rawQuery("SELECT ts,lat,lon,rssi FROM sightings WHERE k=? AND ts>=? ORDER BY ts", arrayOf(key, since.toString())).use { c ->
+        readableDatabase.rawQuery("SELECT ts,lat,lon,rssi FROM sightings WHERE k=? AND ts>=? AND ts<=? ORDER BY ts", arrayOf(key, since.toString(), until.toString())).use { c ->
             while (c.moveToNext()) out += Sighting(c.getLong(0), if (c.isNull(1)) null else c.getDouble(1), if (c.isNull(2)) null else c.getDouble(2), c.getInt(3))
         }
         return out
@@ -207,6 +263,7 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
     /** Location history is never kept longer than 24 hours. */
     fun pruneSightings(olderThan: Long) { writableDatabase.delete("sightings", "ts<?", arrayOf(olderThan.toString())) }
     fun clearSightings() { writableDatabase.delete("sightings", null, null); bump() }
+    fun sightingsCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM sightings", null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
 
     // ---- Alerts ----
     fun addAlert(key: String, model: String, network: String, places: Int, minutes: Int, confidence: String): Long {
@@ -223,15 +280,26 @@ class Db private constructor(ctx: Context) : SQLiteOpenHelper(ctx, "spyfind.db",
         }
     }
 
-    fun alerts(): List<TrackerAlert> {
+    private fun readAlerts(where: String?, args: Array<String>?, limit: Int?): List<TrackerAlert> {
         val out = ArrayList<TrackerAlert>()
-        readableDatabase.rawQuery("SELECT id,k,ts,model,network,places,minutes,confidence,dismissed FROM alerts ORDER BY ts DESC LIMIT 100", null).use { c ->
+        val sql = "SELECT id,k,ts,model,network,places,minutes,confidence,dismissed FROM alerts" +
+            (if (where != null) " WHERE $where" else "") + " ORDER BY ts DESC" + (if (limit != null) " LIMIT $limit" else "")
+        readableDatabase.rawQuery(sql, args).use { c ->
             while (c.moveToNext()) out += TrackerAlert(c.getLong(0), c.getString(1), c.getLong(2), c.getString(3), c.getString(4), c.getInt(5), c.getInt(6), c.getString(7), c.getInt(8) == 1)
         }
         return out
     }
 
-    fun alert(id: Long): TrackerAlert? = alerts().firstOrNull { it.id == id }
+    /** Recent alerts of every kind (for lists). */
+    fun alerts(): List<TrackerAlert> = readAlerts(null, null, 100)
+
+    /** Every unresolved alert. Filtered before any limit, so dismissed ones can never hide it. */
+    fun activeAlerts(): List<TrackerAlert> = readAlerts("dismissed=0", null, null)
+
+    fun activeAlertCount(): Int = readableDatabase.rawQuery("SELECT COUNT(*) FROM alerts WHERE dismissed=0", null).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+
+    /** One alert, looked up directly by its id. */
+    fun alert(id: Long): TrackerAlert? = readAlerts("id=?", arrayOf(id.toString()), 1).firstOrNull()
 
     fun dismissAlert(id: Long) {
         writableDatabase.update("alerts", ContentValues().apply { put("dismissed", 1) }, "id=?", arrayOf(id.toString())); bump()

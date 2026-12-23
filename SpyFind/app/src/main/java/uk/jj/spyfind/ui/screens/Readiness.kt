@@ -51,7 +51,7 @@ fun rememberResumeTick(): Int {
     return tick
 }
 
-enum class Blocker { NO_BLUETOOTH, PERMISSIONS, BLUETOOTH_OFF, LOCATION_OFF, NO_WIFI, CAMERA }
+enum class Blocker { NO_BLUETOOTH, PERMISSIONS, BLUETOOTH_OFF, LOCATION_OFF, NO_WIFI, CAMERA, WIFI_PERMISSIONS }
 
 @Composable
 fun scanBlocker(): Blocker? {
@@ -71,8 +71,9 @@ fun scanBlocker(): Blocker? {
 fun wifiBlocker(): Blocker? {
     val ctx = LocalContext.current
     val tick = rememberResumeTick()
+    // The Wi-Fi check needs location only; it never asks for Bluetooth.
     return remember(tick) { 0 }.let { when {
-        !Perms.hasScan(ctx) -> Blocker.PERMISSIONS
+        !Perms.hasWifi(ctx) -> Blocker.WIFI_PERMISSIONS
         !Perms.locationOn(ctx) -> Blocker.LOCATION_OFF
         uk.jj.spyfind.net.NetScanner.networkInfo(ctx) == null -> Blocker.NO_WIFI
         else -> null
@@ -95,6 +96,9 @@ fun BlockerCard(blocker: Blocker, onFixed: () -> Unit) {
         Blocker.BLUETOOTH_OFF -> Quad(Icons.Rounded.Bluetooth, "Turn on Bluetooth", "Bluetooth is off. SpyFind only listens – it never connects to anything without asking you.", "Turn on Bluetooth")
         Blocker.LOCATION_OFF -> Quad(Icons.Rounded.LocationOn, "Turn on location", "Android only gives apps nearby Bluetooth and Wi-Fi results while location is switched on.", "Open location settings")
         Blocker.NO_WIFI -> Quad(Icons.Rounded.Wifi, "Connect to the Wi-Fi", "Join the Wi-Fi of the place you're checking – a hotel, Airbnb or office. Hidden cameras usually stream over it, so that's where SpyFind can find them.", "Open Wi-Fi settings")
+        Blocker.WIFI_PERMISSIONS -> Quad(Icons.Rounded.Wifi, "Allow location for the Wi-Fi check",
+            "Android only lets apps see the Wi-Fi network's name and nearby camera hotspots with location allowed. It's only used on this phone for this check.",
+            if (asked > 0) "Open app settings" else "Allow")
         Blocker.CAMERA -> Quad(Icons.Rounded.Shield, "Allow the camera", "The lens and infrared finders look through your camera. Nothing is recorded or sent anywhere.", "Allow camera")
     }
     SfCard(Modifier.fillMaxWidth(), highlight = p.warn) {
@@ -113,6 +117,9 @@ fun BlockerCard(blocker: Blocker, onFixed: () -> Unit) {
                     Blocker.BLUETOOTH_OFF -> runCatching { btLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) }
                     Blocker.LOCATION_OFF -> ctx.startActivity(Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                     Blocker.NO_WIFI -> ctx.startActivity(Intent(Settings.ACTION_WIFI_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    Blocker.WIFI_PERMISSIONS -> if (asked > 0) ctx.startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    ) else permLauncher.launch(Perms.wifi)
                     Blocker.CAMERA -> if (asked > 0) ctx.startActivity(
                         Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", ctx.packageName, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     ) else permLauncher.launch(arrayOf(android.Manifest.permission.CAMERA))

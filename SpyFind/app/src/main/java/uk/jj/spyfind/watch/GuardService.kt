@@ -87,6 +87,9 @@ class GuardService : Service() {
             stopSelf(); return START_NOT_STICKY
         }
         if (!running) {
+            // Anything left open from before (the service was stopped or killed) is marked interrupted.
+            runCatching { Db.get(this).closeOpenGuardEvents() }
+            camOpen.clear(); micEvent = -1
             cm.registerAvailabilityCallback(camCb, handler)
             am.registerAudioRecordingCallback(micCb, handler)
             running = true
@@ -101,11 +104,16 @@ class GuardService : Service() {
             runCatching { am.unregisterAudioRecordingCallback(micCb) }
             running = false
         }
+        runCatching { Db.get(this).closeOpenGuardEvents() }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
-    override fun onDestroy() { super.onDestroy(); if (running) { runCatching { cm.unregisterAvailabilityCallback(camCb) }; runCatching { am.unregisterAudioRecordingCallback(micCb) }; running = false } }
+    override fun onDestroy() {
+        super.onDestroy()
+        if (running) { runCatching { cm.unregisterAvailabilityCallback(camCb) }; runCatching { am.unregisterAudioRecordingCallback(micCb) }; running = false }
+        runCatching { Db.get(this).closeOpenGuardEvents() }
+    }
 
     private fun open(): PendingIntent = PendingIntent.getActivity(this, 77,
         Intent(this, MainActivity::class.java).putExtra(TrackerWatchService.EXTRA_ROUTE, "guard").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
@@ -120,7 +128,7 @@ class GuardService : Service() {
         .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE).build()
 
     private fun alert(title: String, text: String) {
-        if (!uk.jj.spyfind.ble.Perms.hasNotifications(this)) return
+        if (!uk.jj.spyfind.ble.Perms.canAlert(this, CH_ALERT)) return // still logged; the screen says alerts are blocked
         val n = NotificationCompat.Builder(this, CH_ALERT).setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
             .setContentText(text).setStyle(NotificationCompat.BigTextStyle().bigText("$text If you didn't just open an app that does this, run a spyware app scan."))
             .setColor(0xFFF59E0B.toInt()).setAutoCancel(true).setContentIntent(open()).setPriority(NotificationCompat.PRIORITY_HIGH).build()

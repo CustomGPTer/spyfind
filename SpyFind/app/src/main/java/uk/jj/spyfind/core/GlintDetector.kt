@@ -98,26 +98,39 @@ data class Tracked(val x: Float, val y: Float, val score: Float, val confirmed: 
 
 /**
  * Lens glints only appear when the torch is on; lights glow either way. With the
- * torch strobing, spots that come and go with the torch build up a score.
+ * torch strobing, a spot is only confirmed after it has been seen with the torch on
+ * AND been gone with the torch off, over more than one blink. A steady light, which
+ * shows in torch-off frames too, never qualifies.
  */
 class GlintTracker(private val matchDist: Float = 0.035f) {
-    private data class P(var x: Float, var y: Float, var score: Float, var seenThisRound: Boolean)
+    private data class P(var x: Float, var y: Float, var score: Float, var seenThisRound: Boolean, var onHits: Int = 0, var offGaps: Int = 0)
     private val points = mutableListOf<P>()
 
     @Synchronized
     fun update(blobs: List<Blob>, torchOn: Boolean, strobe: Boolean): List<Tracked> {
         points.forEach { it.seenThisRound = false }
+        val onFrame = !strobe || torchOn
         for (b in blobs) {
-            val p = points.minByOrNull { hypot(it.x - b.x, it.y - b.y) }?.takeIf { hypot(it.x - b.x, it.y - b.y) < matchDist }
+            // Each tracked spot can match at most one blob per frame, so a cluster can't add up points.
+            val p = points.filter { !it.seenThisRound }.minByOrNull { hypot(it.x - b.x, it.y - b.y) }
+                ?.takeIf { hypot(it.x - b.x, it.y - b.y) < matchDist }
             if (p != null) {
                 p.x = p.x * 0.6f + b.x * 0.4f; p.y = p.y * 0.6f + b.y * 0.4f; p.seenThisRound = true
-                p.score += if (!strobe || torchOn) 1f else -2.5f
-            } else if (!strobe || torchOn) points += P(b.x, b.y, 1f, true)
+                if (onFrame) { p.score += 1f; p.onHits++ } else { p.score -= 2.5f; p.offGaps = 0 } // visible with the torch off: a light, not a lens
+            } else if (points.any { it.seenThisRound && hypot(it.x - b.x, it.y - b.y) < matchDist }) {
+                continue // another blob of the same cluster this frame
+            } else if (onFrame) points += P(b.x, b.y, 1f, true, onHits = 1)
         }
-        points.filter { !it.seenThisRound }.forEach { it.score -= if (!strobe || torchOn) 0.6f else 0f }
+        points.filter { !it.seenThisRound }.forEach {
+            if (onFrame) it.score -= 0.6f
+            else if (it.onHits > 0) it.offGaps++ // correctly dark with the torch off
+        }
         points.forEach { it.score = it.score.coerceAtMost(8f) }
         points.removeAll { it.score <= 0f }
-        return points.map { Tracked(it.x, it.y, it.score, it.score >= 3f) }
+        return points.map {
+            val confirmed = if (strobe) it.score >= 3f && it.onHits >= 3 && it.offGaps >= 2 else it.score >= 3f
+            Tracked(it.x, it.y, it.score, confirmed)
+        }
     }
 
     @Synchronized

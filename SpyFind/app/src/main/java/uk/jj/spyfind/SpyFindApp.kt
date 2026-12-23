@@ -19,6 +19,8 @@ class SpyFindApp : Application() {
         Thread {
             // Location history is never kept longer than 24 hours.
             runCatching { Db.get(this).pruneSightings(System.currentTimeMillis() - TrackerWatchService.DAY_MS) }
+            runCatching { uk.jj.spyfind.watch.PruneReceiver.schedule(this) }
+            runCatching { uk.jj.spyfind.data.Cleanup.removeOrphanPhotos(this) }
         }.start()
     }
 }

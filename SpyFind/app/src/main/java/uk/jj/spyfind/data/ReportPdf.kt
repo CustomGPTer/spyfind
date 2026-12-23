@@ -43,8 +43,24 @@ object ReportPdf {
     fun riskColour(r: Risk) = when (r) { Risk.HIGH -> 0xFFE11D48.toInt(); Risk.MEDIUM -> 0xFFD97706.toInt(); Risk.LOW -> CYAN; Risk.NONE -> 0xFF059669.toInt() }
     fun riskLabel(r: Risk) = when (r) { Risk.HIGH -> "HIGH RISK"; Risk.MEDIUM -> "CHECK IT"; Risk.LOW -> "LOW"; Risk.NONE -> "CLEAR" }
 
+    /** Reports older than this are removed; newer ones stay so a share that's still being read keeps working. */
+    private const val KEEP_MS = 60 * 60_000L
+
+    fun reportsDir(ctx: Context) = File(ctx.cacheDir, "reports")
+
+    /** Removes every report copy kept in the cache (used when History is cleared). */
+    fun clearReports(ctx: Context) { reportsDir(ctx).listFiles()?.forEach { it.delete() } }
+
     fun build(ctx: Context, title: String, subtitle: String, blocks: List<Block>): File {
         val doc = PdfDocument()
+        try {
+            return buildInto(ctx, doc, title, subtitle, blocks)
+        } finally {
+            runCatching { doc.close() }
+        }
+    }
+
+    private fun buildInto(ctx: Context, doc: PdfDocument, title: String, subtitle: String, blocks: List<Block>): File {
         val display = ResourcesCompat.getFont(ctx, R.font.space_grotesk_bold) ?: Typeface.DEFAULT_BOLD
         val body = ResourcesCompat.getFont(ctx, R.font.inter_regular) ?: Typeface.DEFAULT
         val bodyBold = ResourcesCompat.getFont(ctx, R.font.inter_semibold) ?: Typeface.DEFAULT_BOLD
@@ -117,21 +133,31 @@ object ReportPdf {
             }
         }
         footer(); doc.finishPage(page)
-        val dir = File(ctx.cacheDir, "reports").apply { mkdirs(); listFiles()?.forEach { it.delete() } }
-        val out = File(dir, "SpyFind-report-${System.currentTimeMillis()}.pdf")
-        out.outputStream().use { doc.writeTo(it) }
-        doc.close()
+        val dir = reportsDir(ctx).apply { mkdirs() }
+        // Only expire old copies; a report shared a moment ago may still be being read by the other app.
+        val now = System.currentTimeMillis()
+        dir.listFiles()?.forEach { if (now - it.lastModified() > KEEP_MS || it.name.endsWith(".part")) it.delete() }
+        val out = File(dir, "SpyFind-report-$now.pdf")
+        val tmp = File(dir, out.name + ".part")
+        try {
+            tmp.outputStream().use { doc.writeTo(it) }
+            if (!tmp.renameTo(out)) error("Couldn't finish the report file")
+        } catch (t: Throwable) {
+            tmp.delete(); throw t
+        }
         return out
     }
 
-    fun share(ctx: Context, f: File) {
+    /** Returns false if the share sheet couldn't be opened. */
+    fun share(ctx: Context, f: File): Boolean = runCatching {
         val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".files", f)
         val send = Intent(Intent.ACTION_SEND).setType("application/pdf").putExtra(Intent.EXTRA_STREAM, uri)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         ctx.startActivity(Intent.createChooser(send, "Share report").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    }
+    }.isSuccess
 
-    fun scanBlocks(rows: List<SavedDevice>, max: Int = 60): List<Block> = rows.take(max).map { d ->
+    /** Every row is included; pages are added as needed. */
+    fun scanBlocks(rows: List<SavedDevice>): List<Block> = rows.map { d ->
         val r = runCatching { Risk.valueOf(d.risk) }.getOrDefault(Risk.NONE)
         Block.Item(d.title, listOfNotNull(kindFromName(d.kind).label, d.distance.takeIf { it.isNotBlank() }).joinToString(" · ") +
             if (r.rank >= 2 && d.reasons.isNotEmpty()) "\n" + d.reasons.joinToString(" ") else "", riskLabel(r), riskColour(r))
@@ -139,9 +165,12 @@ object ReportPdf {
 
     /** Report for a saved scan from History. */
     fun forScan(ctx: Context, row: ScanRecordRow, list: List<SavedDevice>, typeLabel: String): File {
+        val summary = if (row.type == "apps")
+            "${row.total} apps checked · ${list.size} listed · ${if (row.flagged > 0) "${row.flagged} needed a look" else "nothing suspicious"}."
+        else "${list.size} found · ${if (row.flagged > 0) "${row.flagged} needed a look" else "nothing suspicious"}."
         val blocks = mutableListOf<Block>(
             Block.Heading("Summary"),
-            Block.Para("${list.size} found · ${if (row.flagged > 0) "${row.flagged} needed a look" else "nothing suspicious"}."),
+            Block.Para(summary),
             Block.Heading("Results")
         ) + scanBlocks(list)
         return build(ctx, typeLabel, Fmt.whenText(row.ts), blocks)
@@ -157,22 +186,36 @@ object ReportPdf {
         blocks += Block.Para("${st.checked(type)} of ${type.items.size} places checked · ${st.suspicious(type)} marked suspicious." +
             (if (st.place.isNotBlank()) "\nLocation: ${st.place}" else ""))
         blocks += Block.Heading("Checklist")
+        // Notes and photos only go in for spots still marked suspicious, the same as the screen shows.
         type.items.forEach { item ->
             val s = st.items[item.id] ?: uk.jj.spyfind.core.ItemState()
             val (label, colour) = when (s.status) { 1 -> "CLEAR" to riskColour(Risk.NONE); 2 -> "SUSPICIOUS" to riskColour(Risk.HIGH); else -> "NOT CHECKED" to 0xFF8A9BB8.toInt() }
-            blocks += Block.Item(item.title, s.note.ifBlank { "" }, label, colour)
+            blocks += Block.Item(item.title, if (s.status == 2) s.note else "", label, colour)
         }
-        val photos = type.items.mapNotNull { item -> st.items[item.id]?.photo?.takeIf { it.isNotBlank() }?.let { File(it) to item.title } }.filter { it.first.exists() }
+        val photos = type.items.mapNotNull { item ->
+            st.items[item.id]?.takeIf { it.status == 2 }?.photo?.takeIf { it.isNotBlank() }?.let { File(it) to item.title }
+        }.filter { it.first.exists() }
         if (photos.isNotEmpty()) {
             blocks += Block.Heading("Photos")
             photos.forEach { (f, t) -> blocks += Block.Photo(f, t) }
         }
-        val since = sweep.ts - 60 * 60_000L
+        // Scans belong to this sweep only: the ones run from its own tools, or picked once on the
+        // first export from a bounded window and then remembered, so re-exporting gives the same report.
+        var linked = db.sweepScanIds(sweep.id)
+        if (linked.isEmpty()) {
+            val others = db.linkedScanIds(sweep.id)
+            val since = sweep.ts - 60 * 60_000L
+            val until = System.currentTimeMillis()
+            linked = listOf("bluetooth", "trackers", "wifi").mapNotNull { db.latestScanId(it, since, until, others) }
+            if (linked.isNotEmpty()) db.setSweepScans(sweep.id, linked)
+        }
+        val linkedScans = linked.mapNotNull { db.scan(it) }
         listOf("bluetooth" to "Bluetooth scan", "trackers" to "Tracker scan", "wifi" to "Wi-Fi camera scan").forEach { (k, label) ->
-            db.latestScan(k, since)?.let { (row, list) ->
+            linkedScans.filter { it.first.type == k }.maxByOrNull { it.first.ts }?.let { (row, list) ->
                 blocks += Block.Heading("$label · ${Fmt.time(row.ts)}")
                 val flagged = list.filter { (runCatching { Risk.valueOf(it.risk) }.getOrDefault(Risk.NONE)).rank >= 2 }
-                blocks += Block.Para("${list.size} found · ${flagged.size} needed a look.")
+                blocks += Block.Para("${list.size} found · ${flagged.size} needed a look." +
+                    if (flagged.isEmpty() && list.size > 10) " The first 10 of ${list.size} are listed; the full scan is in History." else "")
                 blocks += scanBlocks(flagged.ifEmpty { list.take(10) })
             }
         }

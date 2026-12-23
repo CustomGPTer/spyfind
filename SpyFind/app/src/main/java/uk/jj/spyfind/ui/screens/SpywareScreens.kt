@@ -90,7 +90,7 @@ import uk.jj.spyfind.ui.components.TopBar
 import uk.jj.spyfind.ui.theme.SF
 
 private fun appKey(pkg: String) = "app:$pkg"
-private fun AppVerdict.riskWith(t: Map<String, TrustedDevice>) = if (appKey(facts.pkg) in t && knownAs == null) Risk.NONE else risk
+private fun AppVerdict.riskWith(t: Map<String, TrustedDevice>) = SpywareScanner.effectiveRisk(this, t)
 
 @Composable
 fun AppIcon(pkg: String, size: Dp) {
@@ -109,6 +109,7 @@ fun SpywareScreen(autoStart: Boolean, onBack: () -> Unit, nav: (String) -> Unit)
     val current by SpywareScanner.current.collectAsState()
     val results by SpywareScanner.results.collectAsState()
     val trusted by Db.get(ctx).trusted.collectAsState()
+    val scanError by SpywareScanner.error.collectAsState()
     var autoDone by rememberSaveable { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var updating by remember { mutableStateOf(false) }
@@ -116,7 +117,8 @@ fun SpywareScreen(autoStart: Boolean, onBack: () -> Unit, nav: (String) -> Unit)
 
     val flagged = results.filter { it.riskWith(trusted).rank >= Risk.MEDIUM.rank }
     val low = results.filter { it.riskWith(trusted) == Risk.LOW }
-    val listVersion = remember(updating) { SpywareScanner.indicators(ctx).let { "${it.apps.size} families · ${it.version}" } }
+    // Counts only the families SpyFind can actually match (some entries list no identifiers).
+    val listVersion = remember(updating) { SpywareScanner.indicators(ctx).let { "${it.matchableCount} families it can match · ${it.version}" } }
 
     Column(Modifier.fillMaxSize()) {
         TopBar("Spyware app scan", onBack) {
@@ -135,6 +137,14 @@ fun SpywareScreen(autoStart: Boolean, onBack: () -> Unit, nav: (String) -> Unit)
                 }
             }
             item {
+                scanError?.let { err ->
+                    SfCard(Modifier.fillMaxWidth().padding(bottom = 12.dp), highlight = p.warn) {
+                        Text("The scan didn't run", style = MaterialTheme.typography.titleSmall, color = p.warn)
+                        Text(err, style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(10.dp))
+                        GhostButton("Try again", Modifier.fillMaxWidth(), Icons.Rounded.Refresh) { SpywareScanner.start(ctx) }
+                    }
+                }
                 when (phase) {
                     ScanPhase.SCANNING -> Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("Checking your apps...", style = MaterialTheme.typography.titleLarge)

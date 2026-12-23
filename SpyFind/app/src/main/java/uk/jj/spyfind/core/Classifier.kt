@@ -40,7 +40,9 @@ data class TrackerInfo(
     val network: TrackerNetwork,
     val model: String,
     val separated: Boolean?,
-    val canPlaySound: Boolean
+    val canPlaySound: Boolean,
+    /** True when only the device's name suggested a tracker (no tracker signal was seen). */
+    val fromName: Boolean = false
 )
 
 data class Classification(
@@ -91,7 +93,9 @@ object Classifier {
             "\\bwyze|\\barlo|\\bblink\\b|\\beufy ?cam|tapo ?c\\d|reolink|hikvision|dahua|\\bimou|ezviz|yi ?home|nest ?cam|icsee|" +
             "jooan|sricam|vstarcam|cloudedge|\\bring (doorbell|cam|stick|spotlight))"
     )
-    private val trackerWords = Regex("(\\btile\\b|smart ?tag|chipolo|airtag|pebblebee|\\bitag\\b|key ?finder|\\btracker\\b|\\bnut\\b|tag$)")
+    // Whole words only: "tag" must be its own word, so names like "Maytag" don't count.
+    private val trackerWords = Regex("(\\btile\\b|smart ?tag|chipolo|airtag|pebblebee|\\bitag\\b|key ?finder|\\btracker\\b|\\bnut\\b|\\btag$)")
+    private val strongTrackerWords = Regex("(\\btile\\b|smart ?tag|chipolo|airtag|pebblebee|\\bitag\\b|key ?finder|\\btracker\\b)")
     private val audioWords = Regex("(buds|airpods|\\bbeats\\b|headphone|headset|earbud|\\bwh-|\\bwf-|\\bjbl\\b|\\bbose\\b|soundcore|jabra|sennheiser|skullcandy|b&o|beoplay|marshall)")
     private val speakerWords = Regex("(speaker|soundbar|\\becho\\b|sonos|\\bboom\\b|\\bflip ?\\d|\\bcharge ?\\d|homepod)")
     private val watchWords = Regex("(watch|\\bband\\b|fitbit|garmin|amazfit|whoop|\\boura\\b|forerunner|fenix|galaxy fit)")
@@ -113,6 +117,13 @@ object Classifier {
 
         // 1. Item trackers from their advertising signatures.
         detectTracker(adv, lname)?.let { t ->
+            if (t.fromName) {
+                // Only the name hints at a tracker, so say so and keep the conclusion modest.
+                val r = if (strongTrackerWords.containsMatchIn(lname)) Risk.MEDIUM else Risk.LOW
+                return Classification(Kind.TRACKER, name ?: t.model, null, r, listOf(
+                    "Its name suggests a tracker or key finder, but it didn't send a tracker signal, so this is only a guess.",
+                    "If you don't recognise it, use the hot/cold finder to see what it is."), t)
+            }
             val risk = when (t.separated) {
                 true -> Risk.HIGH
                 null -> Risk.MEDIUM
@@ -277,7 +288,7 @@ object Classifier {
                 lname.contains("chipolo") -> "Chipolo"
                 else -> "Tracker"
             }
-            return TrackerInfo(TrackerNetwork.GENERIC, model, null, false)
+            return TrackerInfo(TrackerNetwork.GENERIC, model, null, false, fromName = true)
         }
         return null
     }

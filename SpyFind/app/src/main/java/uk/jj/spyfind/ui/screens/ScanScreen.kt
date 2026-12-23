@@ -92,27 +92,28 @@ fun ScanScreen(autoStart: Boolean, trackersOnlyArg: Boolean, onBack: (() -> Unit
     val devices by Radar.devices.collectAsState()
     val progress by Radar.progress.collectAsState()
     val error by Radar.error.collectAsState()
+    val outcome by Radar.outcome.collectAsState()
+    val ranAsTrackers by Radar.mode.collectAsState()
     val trusted by Db.get(ctx).trusted.collectAsState()
     var trackersOnly by rememberSaveable { mutableStateOf(trackersOnlyArg) }
     var autoDone by rememberSaveable { mutableStateOf(false) }
     val blocker = scanBlocker()
 
     fun start() { Radar.startSweep(ctx, trackersOnly) }
+    // The title and result describe the mode the scan actually ran in, not the next selection.
+    val shownTrackers = if (phase == ScanPhase.IDLE) trackersOnly else ranAsTrackers
 
     LaunchedEffect(blocker) {
         if (autoStart && !autoDone && blocker == null && phase != ScanPhase.SCANNING) { autoDone = true; start() }
     }
-    // Save completed sweeps to history once.
-    LaunchedEffect(phase) {
-        if (phase == ScanPhase.DONE) withContext(Dispatchers.IO) { uk.jj.spyfind.data.Saver.bluetooth(ctx, trackersOnly) }
-    }
+    // Completed sweeps are saved by the scanner itself, even if this screen was left.
 
     val sorted = remember(devices, trusted) { sortDevices(devices.values, trusted) }
     val flagged = sorted.filter { it.risk(trusted).rank >= Risk.MEDIUM.rank }
     val rest = sorted.filter { it.risk(trusted).rank < Risk.MEDIUM.rank }
 
     Column(Modifier.fillMaxSize()) {
-        TopBar(if (trackersOnly) "Tracker check" else "Bluetooth scan", onBack) {
+        TopBar(if (shownTrackers) "Tracker check" else "Bluetooth scan", onBack) {
             IconButton(onClick = { nav("help/bluetooth") }) { Icon(Icons.AutoMirrored.Rounded.HelpOutline, "Help", tint = p.muted) }
         }
         LazyColumn(Modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
@@ -134,7 +135,7 @@ fun ScanScreen(autoStart: Boolean, trackersOnlyArg: Boolean, onBack: (() -> Unit
                 when {
                     blocker != null -> BlockerCard(blocker) {}
                     phase == ScanPhase.SCANNING -> ScanningPanel(progress, sorted.size, flagged.size) { Radar.cancelSweep() }
-                    phase == ScanPhase.DONE -> Summary(sorted.size, flagged.size, trackersOnly) { start() }
+                    phase == ScanPhase.DONE -> Summary(sorted.size, flagged.size, ranAsTrackers, outcome, trackersOnly, { trackersOnly = it }) { start() }
                     else -> IdlePanel(trackersOnly, { trackersOnly = it }) { start() }
                 }
                 error?.let {
@@ -187,37 +188,50 @@ private fun ScanningPanel(progress: Float, total: Int, flagged: Int, onStop: () 
 }
 
 @Composable
-private fun Summary(total: Int, flagged: Int, trackers: Boolean, onAgain: () -> Unit) {
+private fun Summary(total: Int, flagged: Int, trackers: Boolean, outcome: uk.jj.spyfind.ble.ScanOutcome, nextTrackers: Boolean, setNext: (Boolean) -> Unit, onAgain: () -> Unit) {
     val p = SF.c
     val pop = remember { Animatable(0.8f) }
     LaunchedEffect(Unit) { pop.animateTo(1f, spring(Spring.DampingRatioMediumBouncy, Spring.StiffnessLow)) }
     val bad = flagged > 0
+    val complete = outcome == uk.jj.spyfind.ble.ScanOutcome.COMPLETE
+    val clean = complete && !bad
     SfCard(Modifier.fillMaxWidth().graphicsLayer { scaleX = pop.value; scaleY = pop.value; alpha = ((pop.value - 0.8f) * 5f).coerceIn(0f, 1f) },
-        highlight = if (bad) p.warn else p.ok) {
+        highlight = if (clean) p.ok else p.warn) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconTile(if (bad) Icons.Rounded.WarningAmber else Icons.Rounded.CheckCircle, if (bad) p.warn else p.ok, 52.dp)
+            IconTile(if (clean) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber, if (clean) p.ok else p.warn, 52.dp)
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Text("Scan complete", style = MaterialTheme.typography.titleLarge)
+                Text(when (outcome) {
+                    uk.jj.spyfind.ble.ScanOutcome.CANCELLED -> "Scan stopped early"
+                    uk.jj.spyfind.ble.ScanOutcome.FAILED -> "Scan didn't run properly"
+                    else -> "Scan complete"
+                }, style = MaterialTheme.typography.titleLarge)
                 Text(
                     when {
                         bad && flagged == 1 -> "1 device needs a look"
                         bad -> "$flagged devices need a look"
+                        !complete -> "Not a full check – this isn't an all-clear"
                         trackers && total == 0 -> "No trackers nearby"
                         else -> "Nothing suspicious found"
                     },
-                    style = MaterialTheme.typography.bodyMedium, color = if (bad) p.warn else p.ok
+                    style = MaterialTheme.typography.bodyMedium, color = if (clean) p.ok else p.warn
                 )
             }
         }
         Spacer(Modifier.height(10.dp))
         Text(
-            if (bad) "Each one is listed below with the reason it was flagged. Tap it to find it with the hot/cold finder."
-            else "$total device${if (total == 1) "" else "s"} heard, none of them cameras or unknown trackers. Bluetooth can't hear every camera – run the Wi-Fi scan and the lens finder too.",
+            when {
+                !complete -> "Only the devices heard before it ended are listed, and this result isn't saved to History. Scan again for a full check."
+                bad -> "Each one is listed below with the reason it was flagged. Tap it to find it with the hot/cold finder."
+                else -> "$total device${if (total == 1) "" else "s"} heard, none of them cameras or unknown trackers. Bluetooth can't hear every camera – run the Wi-Fi scan and the lens finder too."
+            },
             style = MaterialTheme.typography.bodySmall
         )
         Spacer(Modifier.height(14.dp))
-        GhostButton("Scan again", Modifier.fillMaxWidth(), Icons.Rounded.Refresh, onClick = onAgain)
+        // The mode can be changed here too, without going back to the start.
+        Segmented(listOf("All devices", "Trackers only"), if (nextTrackers) 1 else 0) { setNext(it == 1) }
+        Spacer(Modifier.height(10.dp))
+        GhostButton(if (nextTrackers == trackers) "Scan again" else if (nextTrackers) "Check for trackers" else "Scan all devices", Modifier.fillMaxWidth(), Icons.Rounded.Refresh, onClick = onAgain)
     }
 }
 

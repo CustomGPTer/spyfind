@@ -207,7 +207,7 @@ fun FinderScreen(address: String, onBack: () -> Unit) {
 
     val d = focus
     val lost = d == null || now - d.lastSeen > 7_000
-    val closeness = if (lost || d == null) 0f else Distance.closeness(d.smoothed)
+    val closeness = if (lost || d == null) 0f else Distance.closenessFor(d.metres)
     geiger.closeness = if (lost) 0f else closeness
     geiger.sound = settings.sound && !lost
     geiger.haptics = settings.haptics && !lost

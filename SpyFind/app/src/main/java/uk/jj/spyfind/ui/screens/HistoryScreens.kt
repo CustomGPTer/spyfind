@@ -80,7 +80,8 @@ fun HistoryScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
 
     Column(Modifier.fillMaxSize()) {
         TopBar("History", onBack) {
-            if (rows.isNotEmpty()) IconButton(onClick = { confirm = true }) { Icon(Icons.Rounded.DeleteOutline, "Clear history", tint = p.muted) }
+            // Shown whenever there's anything to clear, including room and car checks on their own.
+            if (rows.isNotEmpty() || sweeps.isNotEmpty()) IconButton(onClick = { confirm = true }) { Icon(Icons.Rounded.DeleteOutline, "Clear history", tint = p.muted) }
         }
         if (rows.isEmpty() && sweeps.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(32.dp), contentAlignment = Alignment.Center) {
@@ -97,8 +98,8 @@ fun HistoryScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
         }
         LazyColumn(contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 28.dp)) {
             if (sweeps.isNotEmpty()) {
-                item { SectionLabel("Room and car sweeps") }
-                items(sweeps.take(10), key = { "s" + it.id }) { sw ->
+                item { SectionLabel("Room and car sweeps (${sweeps.size})") }
+                items(sweeps, key = { "s" + it.id }) { sw ->
                     val st = uk.jj.spyfind.core.SweepState.fromJson(sw.json, sw.kind)
                     val t = uk.jj.spyfind.core.Checklists.byId(st.room)
                     val sus = st.suspicious(t)
@@ -125,7 +126,7 @@ fun HistoryScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
                                 Text(scanTypeLabel(r.type), style = MaterialTheme.typography.titleSmall)
-                                Text("${Fmt.time(r.ts)} · ${r.total} device${if (r.total == 1) "" else "s"}", style = MaterialTheme.typography.bodySmall)
+                                Text("${Fmt.time(r.ts)} · ${r.total} " + (if (r.type == "apps") "app${if (r.total == 1) "" else "s"} checked" else "device${if (r.total == 1) "" else "s"}"), style = MaterialTheme.typography.bodySmall)
                             }
                             Pill(if (r.flagged > 0) "${r.flagged} to check" else "All clear", if (r.flagged > 0) p.warn else p.ok)
                             Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = p.faint)
@@ -137,9 +138,13 @@ fun HistoryScreen(onBack: (() -> Unit)?, nav: (String) -> Unit) {
     }
     if (confirm) AlertDialog(
         onDismissRequest = { confirm = false },
-        title = { Text("Clear scan history?") },
-        text = { Text("This deletes every saved scan from this phone. It can't be undone.") },
-        confirmButton = { TextButton(onClick = { db.clearScans(); confirm = false }) { Text("Clear", color = p.danger) } },
+        title = { Text("Clear history?") },
+        text = { Text("This deletes every saved scan and every room and car check from this phone, with their photos and any report copies SpyFind made. " +
+            "Photos you saved to your gallery and reports you shared elsewhere aren't affected. It can't be undone.") },
+        confirmButton = { TextButton(onClick = {
+            confirm = false
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch { uk.jj.spyfind.data.Cleanup.clearHistory(ctx) }
+        }) { Text("Clear", color = p.danger) } },
         dismissButton = { TextButton(onClick = { confirm = false }) { Text("Cancel") } },
         containerColor = p.surface
     )
@@ -160,8 +165,9 @@ fun HistoryDetailScreen(id: Long, onBack: () -> Unit) {
             IconButton(onClick = {
                 val d = data ?: return@IconButton
                 scope.launch {
-                    val f = withContext(Dispatchers.IO) { uk.jj.spyfind.data.ReportPdf.forScan(ctx, d.first, d.second, scanTypeLabel(d.first.type)) }
-                    uk.jj.spyfind.data.ReportPdf.share(ctx, f)
+                    val f = withContext(Dispatchers.IO) { runCatching { uk.jj.spyfind.data.ReportPdf.forScan(ctx, d.first, d.second, scanTypeLabel(d.first.type)) }.getOrNull() }
+                    if (f == null || !uk.jj.spyfind.data.ReportPdf.share(ctx, f))
+                        android.widget.Toast.makeText(ctx, "Couldn't make the report. Check your phone has free space, then try again.", android.widget.Toast.LENGTH_LONG).show()
                 }
             }) { Icon(Icons.Rounded.PictureAsPdf, "Share as PDF", tint = p.accent) }
             IconButton(onClick = { db.deleteScan(id); onBack() }) { Icon(Icons.Rounded.DeleteOutline, "Delete", tint = p.muted) }
@@ -173,7 +179,7 @@ fun HistoryDetailScreen(id: Long, onBack: () -> Unit) {
                     Text(scanTypeLabel(row.type), style = MaterialTheme.typography.titleLarge)
                     Text(Fmt.whenText(row.ts), style = MaterialTheme.typography.bodySmall)
                     Spacer(Modifier.height(8.dp))
-                    Text("${row.total} devices heard · ${if (row.flagged > 0) "${row.flagged} needed a look" else "nothing suspicious"}",
+                    Text((if (row.type == "apps") "${row.total} apps checked" else "${row.total} devices heard") + " · ${if (row.flagged > 0) "${row.flagged} needed a look" else "nothing suspicious"}",
                         style = MaterialTheme.typography.bodyMedium, color = if (row.flagged > 0) p.warn else p.ok)
                 }
             }

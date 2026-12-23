@@ -18,7 +18,9 @@ data class AppFacts(
     val deviceAdmin: Boolean,
     val notificationAccess: Boolean,
     val usageAccess: Boolean,
-    val installedAt: Long
+    val installedAt: Long,
+    /** False when Android wouldn't say who installed the app (not the same as "outside a store"). */
+    val installerKnown: Boolean = true
 )
 
 data class AppVerdict(val facts: AppFacts, val risk: Risk, val score: Int, val knownAs: String?, val reasons: List<String>)
@@ -26,11 +28,18 @@ data class AppVerdict(val facts: AppFacts, val risk: Risk, val score: Int, val k
 data class Indicator(val name: String, val packages: Set<String>, val certs: Set<String>)
 
 class IndicatorList(val version: String, val apps: List<Indicator>) {
-    private val byPkg = HashMap<String, Indicator>().apply { apps.forEach { a -> a.packages.forEach { put(it, a) } } }
-    private val byCert = HashMap<String, Indicator>().apply { apps.forEach { a -> a.certs.forEach { put(it.uppercase(), a) } } }
-    fun byPackage(p: String) = byPkg[p]
-    fun byCertificate(c: String) = byCert[c.uppercase()]
+    // One identifier can belong to several families, so every name is kept, not just the last one read.
+    private val byPkg = HashMap<String, MutableList<Indicator>>().apply { apps.forEach { a -> a.packages.forEach { getOrPut(it) { mutableListOf() } += a } } }
+    private val byCert = HashMap<String, MutableList<Indicator>>().apply { apps.forEach { a -> a.certs.forEach { getOrPut(it.uppercase()) { mutableListOf() } += a } } }
+    fun byPackage(p: String): Indicator? = byPkg[p]?.let { merged(it) }
+    fun byCertificate(c: String): Indicator? = byCert[c.uppercase()]?.let { merged(it) }
     val packageCount get() = byPkg.size
+    /** Families that can actually be matched (they list at least one package or certificate). */
+    val matchableCount get() = apps.count { it.packages.isNotEmpty() || it.certs.isNotEmpty() }
+
+    private fun merged(list: List<Indicator>): Indicator =
+        if (list.size == 1) list[0]
+        else Indicator(list.map { it.name }.distinct().sorted().joinToString(" or "), list.flatMap { it.packages }.toSet(), list.flatMap { it.certs }.toSet())
 
     companion object {
         fun parse(json: String): IndicatorList {
@@ -76,9 +85,11 @@ object AppRiskScorer {
         if (f.accessibility) { s += 3; reasons += "It has Accessibility access – it can read everything on screen and act as you. Spyware relies on this." }
         if (f.deviceAdmin) { s += 3; reasons += "It is a device administrator – this makes it hard to uninstall." }
         if (f.notificationAccess) { s += 2; reasons += "It can read all your notifications, including messages." }
-        if (!f.hasLauncher) { s += 3; reasons += "It has no icon in the app drawer, so it's hidden from view." }
-        val sideloaded = f.installer == null || f.installer !in STORES
+        if (!f.hasLauncher) { s += 2; reasons += "It has no icon in the app drawer. Plug-ins and helper apps often don't, but hidden spyware does this too." }
+        // Only a confirmed installer counts. If Android wouldn't say, that isn't evidence either way.
+        val sideloaded = f.installerKnown && (f.installer == null || f.installer !in STORES)
         if (sideloaded) { s += 2; reasons += if (f.installer == null) "It wasn't installed from an app store." else "It was installed outside an app store (by ${f.installer})." }
+        if (!f.installerKnown) reasons += "Android didn't say where it was installed from."
         if (BG_LOCATION in f.grantedPerms) { s += 2; reasons += "It can track your location in the background." }
         if (MIC in f.grantedPerms) { s += 1; reasons += "It can use the microphone." }
         if (CAMERA in f.grantedPerms) { s += 1; reasons += "It can use the camera." }
@@ -87,10 +98,14 @@ object AppRiskScorer {
         if (CONTACTS in f.grantedPerms) { s += 1; reasons += "It can read your contacts." }
         if (f.usageAccess) { s += 1; reasons += "It can see which apps you use and when." }
         // An ordinary, visible store app with a couple of powers is normal.
-        if (!sideloaded && f.hasLauncher) s -= 2
+        if (f.installerKnown && !sideloaded && f.hasLauncher) s -= 2
+        // A warning needs at least one power that monitoring actually relies on; a hidden icon
+        // or an unknown install source on its own is not enough.
+        val strong = f.accessibility || f.deviceAdmin || f.notificationAccess || BG_LOCATION in f.grantedPerms ||
+            f.grantedPerms.any { it in SMS } || f.grantedPerms.any { it in CALLS } || MIC in f.grantedPerms || CAMERA in f.grantedPerms
         val risk = when {
-            s >= 8 -> Risk.HIGH
-            s >= 5 -> Risk.MEDIUM
+            s >= 8 && strong -> Risk.HIGH
+            s >= 5 && strong -> Risk.MEDIUM
             s >= 3 -> Risk.LOW
             else -> Risk.NONE
         }

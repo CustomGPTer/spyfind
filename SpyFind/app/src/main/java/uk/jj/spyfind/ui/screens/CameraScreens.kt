@@ -3,6 +3,10 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.spyfind.ui.screens
 
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
@@ -102,6 +106,7 @@ private class CamState {
 }
 
 private val filterColours = listOf(Color.Transparent, Color(0xFFFF2D2D), Color(0xFF2DFF2D), Color(0xFF2D6BFF), Color(0xFF9E9E9E))
+private val filterNames = listOf("No colour", "Red", "Green", "Blue", "Grey")
 
 @Composable
 fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> Unit) {
@@ -130,15 +135,26 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
     var uiTick by remember { mutableFloatStateOf(0f) }
     val previewView = remember { PreviewView(ctx).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE; scaleType = PreviewView.ScaleType.FILL_CENTER } }
     val tracker = remember(mode, front) { GlintTracker() }
-    state.strobe = strobe && mode == CamMode.LENS
+    // Strobe detection only runs when the torch really can blink: lens mode, torch switched on,
+    // and a camera that has a flash. Otherwise it falls back to steady-light detection.
+    val hasFlash = camera?.cameraInfo?.hasFlashUnit() == true
+    val strobing = strobe && torch && hasFlash && mode == CamMode.LENS
+    state.strobe = strobing
+    LaunchedEffect(strobing) { tracker.clear(); state.points = emptyList() }
 
     // Bind the camera.
     DisposableEffect(mode, front) {
         uk.jj.spyfind.watch.SelfCamera.inUse = true
         val exec = Executors.newSingleThreadExecutor()
         val future = ProcessCameraProvider.getInstance(ctx)
+        var disposed = false
+        var bound: Array<androidx.camera.core.UseCase> = emptyArray()
         future.addListener({
-            val provider = future.get()
+            if (disposed) return@addListener // left the screen before the camera was ready
+            val provider = runCatching { future.get() }.getOrElse {
+                Toast.makeText(ctx, "The camera couldn't start. Close other camera apps and try again.", Toast.LENGTH_LONG).show()
+                return@addListener
+            }
             val sel = ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY).build()
             val preview = Preview.Builder().setResolutionSelector(sel).build().also { it.surfaceProvider = previewView.surfaceProvider }
             val analysis = ImageAnalysis.Builder().setResolutionSelector(sel)
@@ -163,11 +179,14 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
             runCatching {
                 provider.unbindAll()
                 camera = provider.bindToLifecycle(lifecycle, selector, preview, analysis)
+                bound = arrayOf(preview, analysis)
             }.onFailure { Toast.makeText(ctx, "Couldn't open that camera.", Toast.LENGTH_SHORT).show() }
         }, ContextCompat.getMainExecutor(ctx))
         onDispose {
+            disposed = true
             runCatching { camera?.cameraControl?.enableTorch(false) }
-            runCatching { future.get().unbindAll() }
+            // Never wait on the camera here: only release what this screen bound, if it got that far.
+            if (future.isDone && bound.isNotEmpty()) runCatching { future.get().unbind(*bound) }
             exec.shutdown()
             camera = null
             android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ uk.jj.spyfind.watch.SelfCamera.inUse = false }, 1500)
@@ -202,7 +221,7 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
         // Detections overlay.
         @Suppress("UNUSED_EXPRESSION") uiTick
         val points = state.points
-        val showAll = mode == CamMode.INFRARED || !strobe
+        val showAll = mode == CamMode.INFRARED || !strobing
         Canvas(Modifier.fillMaxSize()) {
             // scanning beam
             val by = size.height * (0.12f + 0.66f * beam)
@@ -220,7 +239,7 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
                 var (nx, ny) = when (rot) { 90 -> (1f - pt.y) to pt.x; 180 -> (1f - pt.x) to (1f - pt.y); 270 -> pt.y to (1f - pt.x); else -> pt.x to pt.y }
                 if (front) nx = 1f - nx
                 val c = Offset(ox + nx * iw * scale, oy + ny * ih * scale)
-                val col = if (pt.confirmed && mode == CamMode.LENS && strobe) Color(0xFFFF3B55) else p.warn
+                val col = if (pt.confirmed && strobing) Color(0xFFFF3B55) else p.warn
                 drawCircle(col.copy(alpha = 0.9f), 34f, c, style = Stroke(4f))
                 drawCircle(col.copy(alpha = 0.5f * (1f - ring)), 34f + 40f * ring, c, style = Stroke(3f))
                 drawCircle(col, 5f, c)
@@ -234,10 +253,13 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
             val found = points.count { it.confirmed || (showAll && it.score >= 2f) }
             Text(
                 when {
-                    found > 0 && mode == CamMode.LENS && strobe -> if (found == 1) "1 possible lens" else "$found possible lenses"
+                    found > 0 && strobing -> if (found == 1) "1 possible lens" else "$found possible lenses"
                     found > 0 -> if (found == 1) "1 bright spot" else "$found bright spots"
                     mode == CamMode.INFRARED && state.sceneMean > 95f -> "Too bright – dim the lights"
-                    mode == CamMode.LENS -> if (strobe) "Torch strobing – lens glints blink" else "Look for small sparkles"
+                    mode == CamMode.LENS && strobing -> "Torch strobing – lens glints blink"
+                    mode == CamMode.LENS && camera != null && !hasFlash -> "No torch on this camera – look for sparkles"
+                    mode == CamMode.LENS && !torch -> "Torch off – look for small sparkles"
+                    mode == CamMode.LENS -> "Look for small sparkles"
                     else -> "Look for glowing dots"
                 },
                 style = MaterialTheme.typography.labelLarge, color = Color.White,
@@ -260,10 +282,12 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
                 Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                     filterColours.forEachIndexed { i, c ->
                         Box(
-                            Modifier.size(44.dp).clip(RoundedCornerShape(12.dp))
+                            Modifier.size(48.dp).clip(RoundedCornerShape(12.dp))
                                 .background(if (i == 0) Color.Black.copy(alpha = 0.4f) else c)
                                 .border(if (filter == i) 3.dp else 1.dp, if (filter == i) Color.White else Color.White.copy(alpha = 0.3f), RoundedCornerShape(12.dp))
-                                .clickable { filter = i },
+                                // Spoken name and selected state for screen readers.
+                                .selectable(selected = filter == i, role = Role.RadioButton) { filter = i }
+                                .semantics { contentDescription = filterNames.getOrElse(i) { "Filter" } + " filter" },
                             contentAlignment = Alignment.Center
                         ) { if (i == 0) Text("Off", style = MaterialTheme.typography.labelMedium, color = Color.White) }
                     }
@@ -286,19 +310,24 @@ fun CameraFinderScreen(startMode: CamMode, onBack: () -> Unit, nav: (String) -> 
                 }
                 Box(
                     Modifier.size(76.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.2f)).border(3.dp, Color.White, CircleShape)
-                        .clickable { snapshot(ctx, previewView, points, front, state) },
+                        .clickable { snapshot(ctx, previewView, points.filter { it.confirmed || (showAll && it.score >= 2f) }, front, state) },
                     contentAlignment = Alignment.Center
                 ) { Box(Modifier.size(58.dp).clip(CircleShape).background(Color.White), contentAlignment = Alignment.Center) {
                     Icon(Icons.Rounded.CameraAlt, "Save a photo", tint = Color.Black) } }
                 if (mode == CamMode.LENS) {
-                    RoundIcon(Icons.Rounded.FlashlightOn, if (strobe) "Strobe on" else "Strobe off", active = strobe) { strobe = !strobe; tracker.clear() }
+                    RoundIcon(Icons.Rounded.FlashlightOn, if (strobe) "Strobe on" else "Strobe off", active = strobe && torch && hasFlash) { strobe = !strobe; tracker.clear() }
                 } else {
                     Box(Modifier.size(48.dp))
                 }
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                if (mode == CamMode.LENS) (if (strobe) "Strobe on – only spots that blink with the torch are marked" else "Steady torch – every sharp sparkle is marked")
+                if (mode == CamMode.LENS) when {
+                    strobing -> "Strobe on – only spots that blink with the torch are marked"
+                    camera != null && !hasFlash -> "This camera has no torch – every sharp sparkle is marked as a possible reflection"
+                    !torch -> "Torch off – every sharp sparkle is marked as a possible reflection"
+                    else -> "Steady torch – every sharp sparkle is marked"
+                }
                 else if (front) "Using the front camera – best for infrared" else "Using the back camera",
                 style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.6f)
             )
@@ -329,7 +358,8 @@ private fun snapshot(ctx: Context, view: PreviewView, points: List<Tracked>, fro
     val ih = if (rot % 180 == 0) st.frameH.toFloat() else st.frameW.toFloat()
     val scale = maxOf(bmp.width / iw, bmp.height / ih)
     val ox = (bmp.width - iw * scale) / 2f; val oy = (bmp.height - ih * scale) / 2f
-    points.filter { it.confirmed || it.score >= 2f }.forEach { pt ->
+    // Draws exactly the markers that were on screen (the caller passes the same selection).
+    points.forEach { pt ->
         var (nx, ny) = when (rot) { 90 -> (1f - pt.y) to pt.x; 180 -> (1f - pt.x) to (1f - pt.y); 270 -> pt.y to (1f - pt.x); else -> pt.x to pt.y }
         if (front) nx = 1f - nx
         c.drawCircle(ox + nx * iw * scale, oy + ny * ih * scale, 40f, paint)

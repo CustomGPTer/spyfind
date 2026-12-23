@@ -73,6 +73,9 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material.icons.rounded.DeleteOutline
 import kotlinx.coroutines.withContext
 import uk.jj.spyfind.ble.Perms
 import uk.jj.spyfind.core.Checklists
@@ -110,7 +113,7 @@ fun RoomsScreen(onBack: () -> Unit, nav: (String) -> Unit) {
     val db = Db.get(ctx)
     val changes by db.changes.collectAsState()
     val recent by produceState(emptyList<Db.SweepRow>(), changes) {
-        val loaded = withContext(Dispatchers.IO) { db.sweeps().take(6) }
+        val loaded = withContext(Dispatchers.IO) { db.sweeps() }
         value = loaded
     }
     Column(Modifier.fillMaxSize()) {
@@ -132,7 +135,7 @@ fun RoomsScreen(onBack: () -> Unit, nav: (String) -> Unit) {
                 }
             }
             if (recent.isNotEmpty()) {
-                SectionLabel("Recent sweeps")
+                SectionLabel("Your sweeps (${recent.size})")
                 recent.forEach { s ->
                     val st = SweepState.fromJson(s.json, s.kind)
                     val t = Checklists.byId(st.room)
@@ -164,27 +167,51 @@ fun RoomSweepScreen(roomId: String, sweepId: Long, onBack: () -> Unit, nav: (Str
     var id by rememberSaveable { mutableLongStateOf(sweepId) }
     var state by remember { mutableStateOf(SweepState(type.id, "", emptyMap())) }
     var loaded by remember { mutableStateOf(false) }
+    // A finished checklist stays finished; looking at it, or tidying a note, doesn't reopen it.
+    var done by remember { mutableStateOf(false) }
+    var savedPlace by remember { mutableStateOf("") }
+    var dirty by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val kind = if (type.id == "car") "car" else "room"
 
     LaunchedEffect(Unit) {
-        if (id > 0) withContext(Dispatchers.IO) { db.sweep(id) }?.let { state = SweepState.fromJson(it.json, type.id) }
+        if (id > 0) withContext(Dispatchers.IO) { db.sweep(id) }?.let {
+            state = SweepState.fromJson(it.json, type.id); done = it.done; savedPlace = state.place
+        }
         loaded = true
     }
-    fun save(done: Boolean = false) {
-        val s = state
-        scope.launch(Dispatchers.IO) { id = db.saveSweep(id, if (type.id == "car") "car" else "room", s.place, s.toJson(), done) }
+    // Saves run one at a time, in order, and always write the newest state, so a slow early
+    // write can't overwrite a later one and two first writes can't create two records.
+    val saveLock = remember { kotlinx.coroutines.sync.Mutex() }
+    fun save() {
+        dirty = false
+        roomSaveScope.launch {
+            saveLock.withLock {
+                val s = state
+                id = db.saveSweep(id, kind, s.place, s.toJson(), done)
+                savedPlace = s.place
+            }
+        }
     }
     fun set(itemId: String, f: (ItemState) -> ItemState) {
         state = state.copy(items = state.items + (itemId to f(state.items[itemId] ?: ItemState()))); save()
     }
+    // Anything not yet written (a place name still in its typing delay) is saved on the way out.
+    DisposableEffect(Unit) { onDispose { if (loaded && (dirty || state.place != savedPlace) && (id > 0 || state.place.isNotBlank())) save() } }
 
     // Photos for suspicious spots.
     var photoFor by rememberSaveable { mutableStateOf<String?>(null) }
     var photoPath by rememberSaveable { mutableStateOf<String?>(null) }
     val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
         val item = photoFor; val path = photoPath
-        if (ok && item != null && path != null) set(item) { it.copy(photo = path) }
+        if (ok && item != null && path != null) {
+            // A retake replaces the old photo file rather than leaving it behind.
+            val old = state.items[item]?.photo?.takeIf { it.isNotBlank() && it != path }
+            set(item) { it.copy(photo = path) }
+            old?.let { o -> roomSaveScope.launch { File(o).delete() } }
+        } else if (path != null) File(path).delete() // cancelled: remove the empty file
     }
     fun launchCamera(itemId: String) {
         val dir = File(ctx.filesDir, "photos").apply { mkdirs() }
@@ -232,11 +259,26 @@ fun RoomSweepScreen(roomId: String, sweepId: Long, onBack: () -> Unit, nav: (Str
                     modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
                     colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = p.accent, unfocusedBorderColor = p.outline)
                 )
-                LaunchedEffect(state.place) { kotlinx.coroutines.delay(600); if (loaded && (state.place.isNotBlank() || id > 0)) save() }
+                // Only a real change to the name is saved, after a short pause in typing.
+                LaunchedEffect(state.place) {
+                    if (!loaded || state.place == savedPlace) return@LaunchedEffect
+                    dirty = true
+                    kotlinx.coroutines.delay(600)
+                    if (state.place.isNotBlank() || id > 0) save()
+                }
             }
             SectionLabel("Tools for this check")
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                type.tools.forEach { t -> GhostButton(t.label, onClick = { nav(t.route) }) }
+                type.tools.forEach { t -> GhostButton(t.label, onClick = {
+                    // Scans started from here are linked to this sweep, so its report uses exactly those.
+                    scope.launch {
+                        saveLock.withLock {
+                            if (id <= 0) id = withContext(Dispatchers.IO) { db.saveSweep(id, kind, state.place, state.toJson(), done) }
+                        }
+                        uk.jj.spyfind.data.Saver.linkSweep = id to System.currentTimeMillis()
+                        nav(t.route)
+                    }
+                }) }
             }
             SectionLabel("Checklist")
             type.items.forEach { item ->
@@ -248,8 +290,8 @@ fun RoomSweepScreen(roomId: String, sweepId: Long, onBack: () -> Unit, nav: (Str
                         Box(Modifier.size(28.dp).clip(RoundedCornerShape(9.dp)).background(when (s.status) { 1 -> p.ok; 2 -> p.danger; else -> Color.Transparent })
                             .border(1.5.dp, when (s.status) { 1 -> p.ok; 2 -> p.danger; else -> p.outline }, RoundedCornerShape(9.dp)), contentAlignment = Alignment.Center) {
                             when (s.status) {
-                                1 -> Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                2 -> Icon(Icons.Rounded.PriorityHigh, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                1 -> Icon(Icons.Rounded.Check, null, tint = if (p.dark) Color(0xFF03141C) else Color.White, modifier = Modifier.size(18.dp))
+                                2 -> Icon(Icons.Rounded.PriorityHigh, null, tint = if (p.dark) Color(0xFF03141C) else Color.White, modifier = Modifier.size(18.dp))
                             }
                         }
                         Spacer(Modifier.width(12.dp))
@@ -264,6 +306,17 @@ fun RoomSweepScreen(roomId: String, sweepId: Long, onBack: () -> Unit, nav: (Str
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 Choice("Clear", s.status == 1, p.ok) { set(item.id) { it.copy(status = if (it.status == 1) 0 else 1) }; expanded = null }
                                 Choice("Suspicious", s.status == 2, p.danger) { set(item.id) { it.copy(status = if (it.status == 2) 0 else 2) }; expanded = item.id }
+                            }
+                            if (s.status != 2 && (s.note.isNotBlank() || s.photo.isNotBlank())) {
+                                Spacer(Modifier.height(8.dp))
+                                Text("Your earlier note${if (s.photo.isNotBlank()) " and photo are" else " is"} kept but left out of the report while this spot isn't marked suspicious.",
+                                    style = MaterialTheme.typography.bodySmall)
+                                Spacer(Modifier.height(6.dp))
+                                GhostButton("Delete the note and photo", Modifier.fillMaxWidth(), Icons.Rounded.DeleteOutline, p.muted) {
+                                    val old = s.photo.takeIf { it.isNotBlank() }
+                                    set(item.id) { it.copy(note = "", photo = "") }
+                                    old?.let { o -> roomSaveScope.launch { File(o).delete() } }
+                                }
                             }
                             if (s.status == 2) {
                                 Spacer(Modifier.height(10.dp))
@@ -283,25 +336,57 @@ fun RoomSweepScreen(roomId: String, sweepId: Long, onBack: () -> Unit, nav: (Str
             Spacer(Modifier.height(10.dp))
             PrimaryButton("Finish and share report", Modifier.fillMaxWidth(), Icons.Rounded.PictureAsPdf) {
                 scope.launch {
+                    done = true
                     val f = withContext(Dispatchers.IO) {
-                        id = db.saveSweep(id, if (type.id == "car") "car" else "room", state.place, state.toJson(), true)
-                        db.sweep(id)?.let { ReportPdf.forSweep(ctx, it) }
+                        runCatching {
+                            saveLock.withLock {
+                                id = db.saveSweep(id, kind, state.place, state.toJson(), true)
+                                savedPlace = state.place
+                            }
+                            db.sweep(id)?.let { ReportPdf.forSweep(ctx, it) }
+                        }.getOrNull()
                     }
-                    if (f != null) ReportPdf.share(ctx, f) else Toast.makeText(ctx, "Couldn't make the report.", Toast.LENGTH_SHORT).show()
+                    val shared = f != null && ReportPdf.share(ctx, f)
+                    if (!shared) Toast.makeText(ctx, "Couldn't make the report. Check your phone has free space, then try again.", Toast.LENGTH_LONG).show()
                 }
             }
             if (suspicious > 0) {
                 Spacer(Modifier.height(10.dp))
                 GhostButton("What to do if you find something", Modifier.fillMaxWidth(), onClick = { nav("guide/found") })
             }
+            if (id > 0) {
+                Spacer(Modifier.height(10.dp))
+                GhostButton("Delete this sweep", Modifier.fillMaxWidth(), Icons.Rounded.DeleteOutline, p.muted) { confirmDelete = true }
+            }
             Spacer(Modifier.height(28.dp))
         }
     }
+    if (confirmDelete) androidx.compose.material3.AlertDialog(
+        onDismissRequest = { confirmDelete = false },
+        title = { Text("Delete this sweep?") },
+        text = { Text("Its checklist, notes and photos are deleted from this phone. It can't be undone.") },
+        confirmButton = { androidx.compose.material3.TextButton(onClick = {
+            confirmDelete = false
+            val photos = state.items.values.mapNotNull { it.photo.takeIf { p -> p.isNotBlank() } }
+            val target = id
+            roomSaveScope.launch { db.deleteSweep(target); photos.forEach { File(it).delete() } }
+            onBack()
+        }) { Text("Delete", color = p.danger) } },
+        dismissButton = { androidx.compose.material3.TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        containerColor = p.surface
+    )
 }
+
+/** Outlives the screen, so a save started just before leaving still finishes. */
+private val roomSaveScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
 
 @Composable
 private fun Choice(text: String, selected: Boolean, color: Color, onClick: () -> Unit) {
-    Text(text, style = MaterialTheme.typography.labelLarge, color = if (selected) Color.White else color,
-        modifier = Modifier.clip(RoundedCornerShape(50)).background(if (selected) color else color.copy(alpha = 0.1f))
+    val p = SF.c
+    // Selected labels use a colour pair that keeps at least 4.5 : 1 contrast in both themes.
+    val fill = if (p.dark) color else when (color) { p.ok -> Color(0xFF047857); p.danger -> Color(0xFFBE123C); else -> color }
+    val fg = if (p.dark) Color(0xFF03141C) else Color.White
+    Text(text, style = MaterialTheme.typography.labelLarge, color = if (selected) fg else color,
+        modifier = Modifier.clip(RoundedCornerShape(50)).background(if (selected) fill else color.copy(alpha = 0.1f))
             .border(1.dp, color.copy(alpha = 0.5f), RoundedCornerShape(50)).clickable(onClick = onClick).padding(horizontal = 18.dp, vertical = 9.dp))
 }

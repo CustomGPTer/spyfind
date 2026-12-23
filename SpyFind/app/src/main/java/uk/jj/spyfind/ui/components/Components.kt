@@ -3,6 +3,10 @@
 // Forks must keep the torusapps.com credit. See NOTICE.
 package uk.jj.spyfind.ui.components
 
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
@@ -116,7 +120,9 @@ fun PrimaryButton(
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val s by animateFloatAsState(if (pressed) 0.96f else 1f, spring(stiffness = 700f), label = "btn")
-    val colors = if (danger) listOf(p.danger, Color(0xFFFB7185)) else listOf(p.accent, p.accent2)
+    // Filled colours are chosen so the label always reaches at least 4.5 : 1 contrast.
+    val colors = if (p.dark) (if (danger) listOf(p.danger, Color(0xFFFB7185)) else listOf(p.accent, p.accent2))
+        else (if (danger) listOf(Color(0xFFBE123C), Color(0xFFE11D48)) else listOf(Color(0xFF0E7490), Color(0xFF0F766E)))
     Row(
         modifier
             .scale(s)
@@ -141,20 +147,21 @@ fun GhostButton(text: String, modifier: Modifier = Modifier, icon: ImageVector? 
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val s by animateFloatAsState(if (pressed) 0.96f else 1f, spring(stiffness = 700f), label = "ghost")
+    // Grows to fit: long labels (helpline names, larger text sizes) wrap instead of being cut off.
     Row(
         modifier
             .scale(s)
-            .height(52.dp)
+            .heightIn(min = 52.dp)
             .clip(RoundedCornerShape(16.dp))
             .background(c.copy(alpha = 0.08f))
             .border(1.dp, c.copy(alpha = 0.45f), RoundedCornerShape(16.dp))
             .clickable(interactionSource = src, indication = null, onClick = onClick)
-            .padding(horizontal = 18.dp),
+            .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
         if (icon != null) { Icon(icon, null, tint = c, modifier = Modifier.size(19.dp)); Spacer(Modifier.width(8.dp)) }
-        Text(text, style = MaterialTheme.typography.labelLarge, color = c, maxLines = 1)
+        Text(text, style = MaterialTheme.typography.labelLarge, color = c, textAlign = TextAlign.Center)
     }
 }
 
@@ -247,13 +254,17 @@ fun SettingRow(title: String, subtitle: String?, icon: ImageVector, checked: Boo
 @Composable
 fun Segmented(options: List<String>, selected: Int, modifier: Modifier = Modifier, onSelect: (Int) -> Unit) {
     val p = SF.c
-    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surfaceHi).border(1.dp, p.outline, RoundedCornerShape(14.dp)).padding(4.dp)) {
+    val fill = if (p.dark) listOf(p.accent, p.accent2) else listOf(Color(0xFF0E7490), Color(0xFF0F766E))
+    // One choice of several: screen readers announce each option and which one is selected.
+    Row(modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(p.surfaceHi).border(1.dp, p.outline, RoundedCornerShape(14.dp)).padding(4.dp)
+        .selectableGroup()) {
         options.forEachIndexed { i, o ->
             val sel = i == selected
             Box(
-                Modifier.weight(1f).height(38.dp).clip(RoundedCornerShape(11.dp))
-                    .background(if (sel) Brush.horizontalGradient(listOf(p.accent, p.accent2)) else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent)))
-                    .clickable { onSelect(i) },
+                Modifier.weight(1f).heightIn(min = 40.dp).clip(RoundedCornerShape(11.dp))
+                    .background(if (sel) Brush.horizontalGradient(fill) else Brush.horizontalGradient(listOf(Color.Transparent, Color.Transparent)))
+                    .selectable(selected = sel, role = Role.Tab) { onSelect(i) }
+                    .padding(vertical = 6.dp, horizontal = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(o, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,

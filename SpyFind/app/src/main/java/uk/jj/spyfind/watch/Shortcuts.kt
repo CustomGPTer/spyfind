@@ -32,10 +32,19 @@ class SpyFindWidget : AppWidgetProvider() {
             val mgr = AppWidgetManager.getInstance(ctx) ?: return
             val ids = runCatching { mgr.getAppWidgetIds(ComponentName(ctx, SpyFindWidget::class.java)) }.getOrNull() ?: return
             if (ids.isEmpty()) return
-            val on = Prefs.get(ctx).now.watchOn
+            val st = Prefs.get(ctx).now
+            // The widget shows what's really happening, not just the saved switch: after a restart
+            // Tracker Watch can't run until SpyFind is opened, and it may be unable to listen.
+            val running = st.watchOn && TrackerWatchService.running
+            val (text, colour) = when {
+                !st.watchOn -> "Tracker Watch off" to 0xFF8C9BB8.toInt()
+                !running -> "Tracker Watch paused – open SpyFind" to 0xFFF59E0B.toInt()
+                st.watchProblem.isNotEmpty() -> "Tracker Watch can't listen" to 0xFFF59E0B.toInt()
+                else -> "Tracker Watch on – protecting you" to 0xFF34D399.toInt()
+            }
             val v = RemoteViews(ctx.packageName, R.layout.widget).apply {
-                setTextViewText(R.id.widget_status, if (on) "Tracker Watch on – protecting you" else "Tracker Watch off")
-                setTextColor(R.id.widget_status, if (on) 0xFF34D399.toInt() else 0xFF8C9BB8.toInt())
+                setTextViewText(R.id.widget_status, text)
+                setTextColor(R.id.widget_status, colour)
                 setOnClickPendingIntent(R.id.widget_sweep, open(ctx, "sweep", 301))
                 setOnClickPendingIntent(R.id.widget_watch, open(ctx, "watch", 302))
                 setOnClickPendingIntent(R.id.widget_root, open(ctx, "home", 303))

@@ -53,6 +53,13 @@ object Distance {
     /** 0..1 closeness for gauges and sound rate: -100 dBm = 0, -35 dBm = 1. */
     fun closeness(rssi: Double): Float = ((rssi + 100.0) / 65.0).coerceIn(0.0, 1.0).toFloat()
 
+    /**
+     * 0..1 closeness from the same distance estimate the words use (so it takes the
+     * device's own transmit power into account): 0.3 m or nearer = 1, 30 m or more = 0.
+     * The gauge, "very hot" and "about 3-6 m" can then never disagree.
+     */
+    fun closenessFor(m: Double): Float = (1.0 - kotlin.math.ln(m.coerceIn(0.3, 30.0) / 0.3) / kotlin.math.ln(100.0)).coerceIn(0.0, 1.0).toFloat()
+
     fun rangeText(m: Double): String = when {
         m < 1.0 -> "under 1 m"
         m < 3.0 -> "about 1-3 m"
